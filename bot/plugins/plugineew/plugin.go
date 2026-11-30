@@ -44,7 +44,7 @@ func NewPlugin() *EEWPlugin {
 			Order:     plugin.LevelNormal,
 			ShowFor:   plugininfo.ShowForGroup | plugininfo.ShowForFriend,
 			Author:    "oldplum",
-			Version:   "1.3.1",
+			Version:   "1.3.2",
 		},
 	}
 }
@@ -96,7 +96,19 @@ func (p *EEWPlugin) StartCron(ctx context.Context, bot bot.Bot, c plugin.CronMan
 	return nil
 }
 
+// trackWork 把一次性后台任务登记为「进行中」：新框架上 Bot 重启会等待它完成；
+// 旧框架没有 TrackWork 能力时退化为直接执行（功能不受影响）。
+func trackWork(b bot.Bot, label string) func() {
+	if wt, ok := b.(interface{ TrackWork(string) func() }); ok {
+		return wt.TrackWork(label)
+	}
+	return func() {}
+}
+
 func (p *EEWPlugin) broadcastWeatherCron(b bot.Bot) {
+	// 登记为进行中的一次性推送：Bot 重启会等本次气象播报结束再替换进程
+	end := trackWork(b, "气象定时播报")
+	defer end()
 	urlStr := "https://api.wolfx.jp/weather_rank.json"
 	req, err := http.NewRequest("GET", urlStr, nil)
 	if err != nil {
@@ -583,6 +595,10 @@ func isQuietTime(now time.Time, startStr, endStr string) bool {
 }
 
 func (p *EEWPlugin) processEEWEvent(bot bot.Bot, event EEWEvent) {
+	// 登记为进行中的一次性推送：Bot 重启会等本次事件处理（含多群发送）结束
+	// 再替换进程，避免推送发到一半被截断；常驻连接/轮询循环本身不登记
+	end := trackWork(bot, "地震预警推送")
+	defer end()
 	mag := event.GetMagnitude()
 	loc := event.GetLocation()
 
