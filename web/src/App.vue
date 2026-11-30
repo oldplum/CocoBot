@@ -26,7 +26,7 @@
         <div class="min-w-0">
           <div class="brand-name flex items-center gap-1.5">
             <span>COCOBOT</span>
-            <span class="text-[9px] px-1.5 py-0.5 bg-black/5 text-slate-600 rounded font-mono font-normal tracking-normal">{{ auth.cocobotVersion || 'v1.9.0' }}</span>
+            <span class="text-[9px] px-1.5 py-0.5 bg-black/5 text-slate-600 rounded font-mono font-normal tracking-normal">{{ auth.cocobotVersion || 'v1.9.1' }}</span>
           </div>
           <div class="brand-sub">CONSOLE · 控制面板</div>
           <div class="text-[9px] text-slate-400 leading-tight tracking-wider mt-0.5">Based on AniaBot {{ auth.frameworkVersion || 'v4.8.5' }}</div>
