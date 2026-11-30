@@ -49,7 +49,8 @@ func (b *responsesBackend) generate(ctx context.Context, messages []Message, opt
 		return GenerateResponse{}, TokenUsage{}, err
 	}
 
-	resp, err := b.client.Responses.New(ctx, params)
+	resp, err := b.client.Responses.New(ctx, params,
+		openaiRequestHeaderOptions(opts.requestHeaders)...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return GenerateResponse{}, TokenUsage{}, ctx.Err()
@@ -66,13 +67,16 @@ func (b *responsesBackend) generateStream(ctx context.Context, messages []Messag
 		return GenerateResponse{}, TokenUsage{}, false, err
 	}
 
-	stream := b.client.Responses.NewStreaming(ctx, params)
+	stream := b.client.Responses.NewStreaming(ctx, params,
+		openaiRequestHeaderOptions(opts.requestHeaders)...)
 	defer stream.Close()
 
 	acc := newResponsesStreamAccumulator(opts.OnStreamDelta)
 	started := false
 	for stream.Next() {
 		event := stream.Current()
+		// 向流空闲看门狗报告一次活动（无看门狗时为空操作），见 llmguard.go
+		notifyStreamActivity(ctx)
 		acc.Add(event)
 		started = true // 任何流事件都算已开始输出
 	}

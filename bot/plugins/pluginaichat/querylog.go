@@ -3,6 +3,7 @@ package pluginaichat
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jeanhua/AniaBot/bot/component/aichat"
@@ -74,11 +75,21 @@ func (p *AIChatPlugin) beginQuery(chat *aichat.ChatBot, id message.QID, isGroup 
 	seen := make(map[message.QID]struct{}, len(batch))
 	for i := range batch {
 		uid := batch[i].Sender.UserId
+		// 合成消息（子代理完成通知、目标续跑、/resume 恢复提示等）的 Sender 是
+		// 占位 0，不是真实触发人：跳过，否则面板会显示「来自 qq:0」。
+		if uid == message.FromUint64(0) {
+			continue
+		}
 		if _, ok := seen[uid]; ok {
 			continue
 		}
 		seen[uid] = struct{}{}
 		senders = append(senders, uid.String())
+	}
+	// 整批都是合成消息时没有人类发送者：回退为会话目标（群号 / 好友号），面板
+	// 展示真实 ID 而不是 0，触发人筛选也能按目标会话命中。
+	if len(senders) == 0 && id != "" {
+		senders = append(senders, id.String())
 	}
 	r := &queryRecorder{start: time.Now(), key: sessionKey(id, isGroup)}
 	r.entry = p.queryLogger.Record(querylog.Entry{
@@ -139,7 +150,30 @@ func (p *AIChatPlugin) finishQuery(r *queryRecorder, chat *aichat.ChatBot, usage
 	// 并入主请求循环之外派生的消耗（异步子代理 / team_run 成员 / 备用图片识别，
 	// 见 usageacc.go），使统计反映会话的完整成本（配额在各派生调用点单独累加）
 	extra := p.takeExtraUsage(r.key)
-	p.writeQueryResult(r, usage, extra, status, reply, "", errText)
+	p.writeQueryResult(r, usage, extra, status, reply, "", errText, stopReasonFromError(err))
+}
+
+// appendInterjectionsToQuery 把运行中插话追加到 Query 日志的 Query 字段。
+//
+// Query 日志一条记录对应「本次触发 → 最终响应」的完整过程（Entry.Query 的语义
+// 是合并后的用户输入），插话是本次处理期间用户补充的输入，按实际注入顺序追加在
+// 原始输入之后：面板「Query 日志」、导出 JSON 与关键词筛选都能看到「处理中用户
+// 又说了什么」。写入经 Logger.Update（内部串行化），与工具明细的增量落盘互不
+// 覆盖；同一批插话只回调一次（见 buildInterjectionSteer），不会重复追加。
+// r 为 nil（Query 日志禁用）或没有待记录文本时跳过。
+func (p *AIChatPlugin) appendInterjectionsToQuery(r *queryRecorder, texts []string) {
+	if r == nil || p.queryLogger == nil || len(texts) == 0 {
+		return
+	}
+	p.queryLogger.Update(r.entry.ID, func(e *querylog.Entry) {
+		var sb strings.Builder
+		sb.WriteString(e.Query)
+		for _, text := range texts {
+			sb.WriteString("\n\n【处理中插话】\n")
+			sb.WriteString(text)
+		}
+		e.Query = sb.String()
+	})
 }
 
 // beginProactiveQuery 开始记录一次主动互动执行。与普通 Query 的区别：Kind 标记
@@ -191,7 +225,7 @@ func (p *AIChatPlugin) finishProactiveQuery(r *queryRecorder, usage aichat.Token
 	} else if status == "" {
 		status = querylog.StatusSuccess
 	}
-	p.writeQueryResult(r, usage, aichat.TokenUsage{}, status, reply, note, errText)
+	p.writeQueryResult(r, usage, aichat.TokenUsage{}, status, reply, note, errText, "")
 }
 
 // beginConsoleQuery 开始记录一次面板试聊 Query。试聊复用真实对话管线，因此同样
@@ -242,12 +276,14 @@ func (p *AIChatPlugin) finishConsoleQuery(r *queryRecorder, usage aichat.TokenUs
 			status = querylog.StatusError
 		}
 	}
-	p.writeQueryResult(r, usage, aichat.TokenUsage{}, status, reply, note, errText)
+	p.writeQueryResult(r, usage, aichat.TokenUsage{}, status, reply, note, errText, "")
 }
 
 // writeQueryResult 把一次 Query 的终态写回记录：状态、耗时、token 用量、
 // 工具调用明细与结果说明。普通 Query 与主动互动共用，保证两边字段回填一致。
-func (p *AIChatPlugin) writeQueryResult(r *queryRecorder, usage, extra aichat.TokenUsage, status querylog.Status, reply, note, errText string) {
+// stop_reason 仅普通对话回填，其余来源传空；task_id 属于历史关联字段，
+// 普通回合已不再登记任务，因此这里不改写它（旧记录的值原样保留）。
+func (p *AIChatPlugin) writeQueryResult(r *queryRecorder, usage, extra aichat.TokenUsage, status querylog.Status, reply, note, errText, stopReason string) {
 	toolCalls := r.toolCalls
 	p.queryLogger.Update(r.entry.ID, func(e *querylog.Entry) {
 		e.Status = status
@@ -262,5 +298,6 @@ func (p *AIChatPlugin) writeQueryResult(r *queryRecorder, usage, extra aichat.To
 		e.Reply = reply
 		e.Note = note
 		e.Error = errText
+		e.StopReason = stopReason
 	})
 }

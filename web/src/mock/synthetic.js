@@ -219,12 +219,12 @@ export function buildMsgLogs(now) {
 
 const QUERIES = [
   { q: '帮我总结一下今天的群聊都聊了什么', tools: [['qq_get_msg_history', '读取群最近 200 条消息'], ['subagent_run', '归纳话题并写成简报']] },
-  { q: 'MCP 的 streamable 和 sse 有什么区别？', tools: [['skill_read', '读取内置 web 技能用法'], ['bash', 'webctl.py search --deepseek "MCP 传输协议"']] },
-  { q: '今天有什么科技新闻', tools: [['bash', 'webctl.py search --deepseek "今日科技新闻"'], ['bash', 'webctl.py fetch --deepseek "https://example.com/news"']] },
+  { q: 'MCP 的 streamable 和 sse 有什么区别？', tools: [['skill_read', '读取内置 web 技能用法'], ['bash', 'webctl.py search "MCP 传输协议"']] },
+  { q: '今天有什么科技新闻', tools: [['bash', 'webctl.py search "今日科技新闻"'], ['bash', 'webctl.py fetch "https://example.com/news"']] },
   { q: '记一下：周五晚上团建', tools: [['memory_save', '保存到群聊长期记忆']] },
   { q: '看看这张图里报错是什么意思', tools: [['load_images', '加载用户发送的截图']] },
   { q: '帮我建个每天早上 8 点的早报任务', tools: [['clock_create', '创建定时任务「每日早报」']] },
-  { q: 'AniaBot 怎么部署到 docker', tools: [['bash', 'webctl.py fetch --deepseek "https://docs.aniabot.dev/deploy"']] },
+  { q: 'AniaBot 怎么部署到 docker', tools: [['bash', 'webctl.py fetch "https://docs.aniabot.dev/deploy"']] },
   { q: '写一个快速排序，Go 语言的', tools: [] },
   { q: '群友小张的 QQ 号是多少', tools: [['qq_get_group_member_list', '检索群成员列表']] },
   { q: '现在服务器负载怎么样', tools: [['bash', 'uptime && free -h']] },
@@ -271,6 +271,16 @@ export function buildQueryLogs(now) {
     if (proactive) item.kind = 'proactive'
     if (panel) item.note = '面板试聊会话「通用试聊」'
     else item.senders = [pick(MEMBERS).id]
+    // 普通回合的停止原因（面板列表/详情展示；主动互动与试聊不记录）
+    if (!proactive && !panel) {
+      item.stop_reason = {
+        success: 'completed',
+        running: '',
+        error: 'error',
+        timeout: 'timeout',
+        interrupted: 'user_stop',
+      }[status] || ''
+    }
     if (q.tools.length) {
       item.tool_calls = q.tools.map(([name, args]) => ({
         name, arguments: args,
@@ -290,7 +300,14 @@ export function buildQueryLogs(now) {
     n++
     t += ri(4, 9) * 60 * 1000
   }
-  return items.reverse()
+  items.reverse()
+  // 演示「Query 日志 → 后台任务」互跳：给一条群聊记录关联一个真实存在的后台任务
+  const linked = items.find((x) => !x.kind && x.chat_type === 'group')
+  if (linked) {
+    linked.task_id = 't-m5x0ta-9c4b'
+    linked.stop_reason = 'completed'
+  }
+  return items
 }
 
 //  定时任务日志（tasklog.Entry 形状，围绕 3 个真实任务）
@@ -537,11 +554,11 @@ export function buildContacts(kind) {
 
 const SKILLS = [
   {
-    name: 'web', description: '联网搜索与网页抓取（内置 CLI，需启用 bash 工具）',
+    name: 'web', description: '联网搜索与网页抓取（内置 CLI，需启用 bash 工具，支持多个搜索平台）',
     location: '.builtin/web/SKILL.md', builtin: true, refs: [], extras: ['webctl.py'],
-    content: '---\nname: web\ndescription: 联网搜索与网页抓取（内置 CLI，需启用 bash 工具）：查最新资料、核实外部事实、读取网页正文\n---\n\n# 联网搜索与网页抓取\n\n需要最新资讯、外部事实或网页正文时，先读取本技能，再按说明用 bash 执行附带脚本。\n\n## 命令\n\n```bash\npython3 "<webctl.py 的绝对路径>" search --deepseek "查询词" [--count 8] [--content]\npython3 "<webctl.py 的绝对路径>" fetch --deepseek "https://example.com/article" [--offset 8000]\n```\n\n- 需要 DEEPSEEK_API_KEY 环境变量\n- 搜索结果摘要够用就不必抓正文；长文用 --offset 续读\n',
+    content: '---\nname: web\ndescription: 联网搜索与网页抓取（内置 CLI，需启用 bash 工具，支持多个搜索平台）：查最新资料、核实外部事实、读取网页正文\n---\n\n# 联网搜索与网页抓取\n\n需要最新资讯、外部事实或网页正文时，先读取本技能，再按说明用 bash 执行附带脚本。\n\n## 命令\n\n```bash\npython3 "<webctl.py 的绝对路径>" providers\npython3 "<webctl.py 的绝对路径>" search "查询词" [--count 8] [--content]\npython3 "<webctl.py 的绝对路径>" fetch "https://example.com/article"\n```\n\n- 需要至少一个平台 API Key（DEEPSEEK_API_KEY / TAVILY_API_KEY / EXA_API_KEY / FIRECRAWL_API_KEY / JINA_API_KEY），不指定平台时自动检测\n- 搜索结果摘要够用就不必抓正文；fetch 返回完整正文\n',
     files: [
-      { name: 'webctl.py', kind: 'extra', size: 8214, content: '#!/usr/bin/env python3\n"""AniaBot 内置 web 技能 CLI：搜索与抓取（DeepSeek）"""\n' },
+      { name: 'webctl.py', kind: 'extra', size: 27754, content: '#!/usr/bin/env python3\n"""AniaBot 内置 web 技能 CLI：搜索与抓取（多平台）"""\n' },
     ],
   },
   {
@@ -551,7 +568,7 @@ const SKILLS = [
     content: '---\nname: aniabot\ndescription: CocoBot 自身说明书（基于 AniaBot 的配置项与生效时机、Web 面板、聊天指令、排障）\n---\n\n# CocoBot 自身说明书（基于 AniaBot）\n\n你跑在 CocoBot 上，它是基于 AniaBot 的定制发行版。全部配置存在数据库里，改完重启生效；重启由管理员发送 /reboot 或面板点重启。\n\n- 查配置用 config_get（需开启配置管理工具），改配置用 config_set（需管理员审批，重启生效）\n- 扩展配置 config_file_get/set 管理 mcp / prompt / hooks / commands 四份 JSON，prompt/hooks/commands 数秒生效，mcp 需重启\n- 详细键表见 reference/config.md，面板页面见 reference/panel.md，排障见 reference/troubleshooting.md\n',
     files: [
       { name: 'reference/config.md', kind: 'reference', size: 13041, content: '# CocoBot 配置全景（基于 AniaBot）\n\n配置全部存在数据库（ania_kv 表），修改后重启生效。详见 reference/config.md 的键表。\n' },
-      { name: 'reference/panel.md', kind: 'reference', size: 3270, content: '# Web 控制面板地图\n\n默认 http://127.0.0.1:7700，页面：状态总览、控制台日志、Query 日志、技能管理、配置管理、扩展配置、插件市场……\n' },
+      { name: 'reference/panel.md', kind: 'reference', size: 3270, content: '# Web 控制面板地图\n\n默认 http://127.0.0.1:7700，侧边栏分组：总览（状态总览、Token 用量）、对话（试聊室、会话上下文）、日志（控制台日志、消息与操作日志、AI 运行记录）、AI 能力（AI 定时任务、记忆与知识库、技能管理、Agent 团队）、系统（配置管理、通讯录、插件市场、自动更新）。\n' },
       { name: 'reference/troubleshooting.md', kind: 'reference', size: 5570, content: '# 排障手册\n\n先看面板「控制台日志」，再区分是没连上、没配置、被拦住、超时还是外部接口报错。\n' },
     ],
   },

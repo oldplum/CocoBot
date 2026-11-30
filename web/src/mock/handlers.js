@@ -74,6 +74,217 @@ function rebase(value, key) {
 const now0 = Date.now()
 const bootAt = now0 - (2 * 3600 + 42 * 60) * 1000 // 演示：Bot 已运行 2 小时 42 分
 
+// 后台任务注册表演示数据（时间戳为 unix 秒，与 /api/agent-tasks 返回一致）。
+// 普通回合不再写入任务表，真实接口也不会返回历史 turn 行。
+function buildAgentTasks(nowSec) {
+  const t = (delta) => nowSec - delta
+  return [
+    { id: 't-m5x19k-8a1d', session_key: 'g:qq:123456', kind: 'subagent', status: 'running', title: '检索并整理 Vue 3 组合式 API 的迁移要点', result: '', error: '', stop_reason: '', meta: '{"tools":3}', tokens: 1820, created_at: t(120), started_at: t(118), updated_at: t(8), finished_at: 0 },
+    { id: 't-m5x18c-2b7e', session_key: 'f:qq:10000', kind: 'handoff', status: 'waiting', title: '后台运行测试套件并等待结果', result: '', error: '', stop_reason: '', meta: '{"waiting":"team_member"}', tokens: 640, created_at: t(300), started_at: t(298), updated_at: t(20), finished_at: 0 },
+    { id: 't-m5x0ta-9c4b', session_key: 'g:qq:123456', kind: 'subagent', status: 'completed', title: '总结群聊近 100 条消息的讨论主题', result: '近 100 条消息主要围绕：1. 周末活动安排（约 40%）；2. 新版面板的截图与主题色讨论（约 35%）；3. 代码问题排查（约 25%）。\n活动安排集中在周六下午，有 6 人报名。', error: '', stop_reason: 'completed', meta: '{"tools":4,"iterations":6}', tokens: 5321, created_at: t(900), started_at: t(898), updated_at: t(700), finished_at: t(702) },
+    { id: 't-m5x0aa-1e6f', session_key: 'f:qq:10000', kind: 'workflow', status: 'failed', title: '多步骤迁移与构建校验', result: '', error: '步骤 build 失败：vite build failed（详见 tool-output 日志）', stop_reason: 'error', meta: '{"steps":3,"done":2}', tokens: 0, created_at: t(1800), started_at: t(1799), updated_at: t(1730), finished_at: t(1731) },
+    { id: 't-m5wzta-4d2a', session_key: 'g:qq:123456', kind: 'team_run', status: 'completed', title: '并行调研三个技术方案', result: '三个方案已汇总：A 方案成本最低…', error: '', stop_reason: 'completed', meta: '{"members":[{"name":"researcher","status":"completed","tokens":2400,"duration_ms":42000},{"name":"writer","status":"completed","tokens":1800,"duration_ms":28000}]}', tokens: 4210, created_at: t(5400), started_at: t(5398), updated_at: t(3600), finished_at: t(3601) },
+    { id: 't-m5wz8s-7b3c', session_key: 'g:qq:123456', kind: 'team_member', parent_id: 't-m5wzta-4d2a', status: 'completed', title: '整理方案对比表的输出', result: '对比表已生成。', error: '', stop_reason: 'completed', meta: '{"iterations":3,"tool_calls":[{"name":"write_file","arguments":"对比表.md","result":"已写入","duration_ms":1200}]}', tokens: 1800, created_at: t(5390), started_at: t(5388), updated_at: t(5000), finished_at: t(5001) },
+    { id: 't-m5wy2m-6c0d', session_key: 'f:qq:10000', kind: 'handoff', status: 'interrupted', title: '交接：继续整理周报数据', result: '', error: '', stop_reason: 'aborted', meta: '{}', tokens: 0, created_at: t(9000), started_at: 0, updated_at: t(8200), finished_at: 0 },
+  ]
+}
+const agentGoals = [
+  { session_key: 'g:qq:123456', objective: '把项目的构建流程迁移到 Vite 5，修复全部构建警告并跑通 CI', phase: 'active', rounds_started: 2, max_rounds: 64, blocked_code: '', blocked_message: '', updated_at: Math.floor(now0 / 1000) - 600 },
+]
+
+// 「上下文管理」演示数据：会话摘要 + 完整上下文快照（system 分段 / 消息 / 工具定义）。
+// chars 与 token 估算口径与后端一致（约 2 字符折 1 token，图片按固定值计）。
+const runeLen = (s) => [...(s || '')].length
+const estTok = (n) => Math.floor(n / 2)
+
+function contextSection(key, title, content) {
+  const chars = runeLen(content)
+  return { key, title, content, chars, est_tokens: estTok(chars) }
+}
+
+function contextTool(name, description, parameters) {
+  const params = JSON.stringify(parameters)
+  const chars = runeLen(name) + runeLen(description) + params.length
+  return { name, description, parameters: params, chars, est_tokens: estTok(chars) }
+}
+
+function contextMessage(role, text, extra = {}) {
+  let chars = runeLen(text) + runeLen(extra.reasoning || '')
+  for (const tc of extra.tool_calls || []) chars += runeLen(tc.name) + runeLen(tc.arguments)
+  return { role, text, chars, est_tokens: estTok(chars) + (extra.images || 0) * 1000, ...extra }
+}
+
+function finalizeContextDetail(d) {
+  d.system_chars = d.system.reduce((a, s) => a + s.chars, 0)
+  d.system_tokens = d.system.reduce((a, s) => a + s.est_tokens, 0)
+  d.history_chars = d.messages.reduce((a, m) => a + m.chars, 0)
+  d.history_tokens = d.messages.reduce((a, m) => a + m.est_tokens, 0)
+  d.tools_chars = d.tools.reduce((a, t) => a + t.chars, 0)
+  d.tools_tokens = d.tools.reduce((a, t) => a + t.est_tokens, 0)
+  d.total_chars = d.system_chars + d.history_chars + d.tools_chars
+  d.total_tokens = d.system_tokens + d.history_tokens + d.tools_tokens
+  return d
+}
+
+function buildContextFixtures(nowSec) {
+  const t = (delta) => nowSec - delta
+
+  const prompt =
+    '你是一个运行在即时通讯平台上的 AniaBot 助手，在群聊和私聊中帮用户解决实际问题。回答要准确、简洁、自然，不堆砌术语，不要长篇大论，也不要复述工具说明。\n\n' +
+    '## 一般处理流程\n1. 先理解用户意图。上下文不清、指代不明或涉及过去的事时，先调用历史消息工具查看最近消息，再用 memory_search / kb_search 找已有背景；仍不足再问用户。\n' +
+    '2. 按“最小必要”原则选择工具：能直接回答的不查，能读不写，能一次完成的不反复调用。\n' +
+    '3. 工具结果不等于最终回复。拿到结果后提炼成用户能看懂的回答。\n' +
+    '4. 用户意图不明确时，先问一句简短问题，不要擅自执行删除、修改、重启等有副作用操作。'
+  const skills =
+    '- web：联网搜索与网页抓取（需要 bash 工具与搜索服务商 API Key）\n' +
+    '- aniabot：本 Bot 自身的使用手册（面板页面、配置键、聊天指令）'
+  const scene =
+    '\n\n【长期记忆】你拥有跨会话的长期记忆能力：对话中得知的用户称呼/偏好/重要信息、群里的约定或值得记住的事件，应主动调用 memory_save 保存……\n\n' +
+    '【知识库】你拥有知识库检索能力：遇到需要查资料、或用户询问知识库中应有文档的问题时，先调用 kb_search 检索……\n\n' +
+    '【任务编排与时间预算】\n1. 判断任务规模：预计需要 3 步以上工具调用、超过 1 分钟时，直接调用 subagent_run 委派给子代理后台执行。\n' +
+    '2. 委派后不要等待、不要轮询。\n3. 多个互相独立的子任务，必须放在同一条回复里并行启动。\n\n' +
+    '【消息拆分】需要把回复拆成多条消息时，用单独一行 ||| 作为分隔符（代码块内不生效）。一次建议不超过 3 条……\n\n' +
+    '【@ 指引】需要 @ 某位群成员时，直接写占位符 [at:id:用户ID]，发送时会解析为真实的 @……\n\n' +
+    '【当前对话场景】\n你正在一个群聊中与多位成员对话，会话 ID：qq:123456，群名：AniaBot 交流群，成员 486 人\n' +
+    '用户消息以 [nickname:昵称 id:用户ID] 开头，id 即该发言者在当前平台的用户 ID。'
+
+  const tools = [
+    contextTool('time', '获取当前时间（含日期与星期），回答依赖当前时间的问题时使用', {
+      type: 'object', properties: {}, required: [],
+    }),
+    contextTool('qq_get_msg_history', '读取当前群聊的历史消息，可按 user_id 只看某个群成员的发言', {
+      type: 'object',
+      properties: {
+        count: { type: 'integer', description: '拉取条数，默认 30' },
+        user_id: { type: 'string', description: '只看该用户的消息' },
+      },
+      required: [],
+    }),
+    contextTool('load_images', '按图片哈希加载消息中的图片（消息里以 [图片 <hash> url:<url>] 标识）', {
+      type: 'object',
+      properties: { hashes: { type: 'array', items: { type: 'string' }, description: '需要查看的图片哈希' } },
+      required: ['hashes'],
+    }),
+    contextTool('memory_search', '检索当前会话的长期记忆', {
+      type: 'object', properties: { query: { type: 'string', description: '检索关键词' } }, required: ['query'],
+    }),
+    contextTool('memory_save', '保存一条值得长期记住的事实', {
+      type: 'object', properties: { content: { type: 'string', description: '完整自洽的一句话事实' } }, required: ['content'],
+    }),
+    contextTool('todo_write', '创建或更新当前会话的任务清单（全量替换，传空数组清空）', {
+      type: 'object',
+      properties: {
+        todos: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              content: { type: 'string', description: '任务内容' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+            },
+            required: ['content', 'status'],
+          },
+        },
+      },
+      required: ['todos'],
+    }),
+    contextTool('subagent_run', '把自包含的子任务委派给后台子代理执行，立即返回', {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: '任务描述，必须自包含' },
+        name: { type: 'string', description: '子代理名称（小写字母开头，可含数字与连字符）' },
+      },
+      required: ['task'],
+    }),
+  ]
+
+  const messagesA = [
+    contextMessage('user', '[nickname:管理员 id:qq:10000] 帮我看看最近群里都在聊什么，顺便整理成三条要点'),
+    contextMessage('assistant', '我先把最近的消息拉出来看看。', {
+      tool_calls: [{ name: 'qq_get_msg_history', arguments: '{"count":100}' }],
+    }),
+    contextMessage('tool', '{"messages":[{"nickname":"K","text":"周末有人去爬山吗"},{"nickname":"Neko","text":"新版面板的截图我发群里了"},{"nickname":"Momo","text":"构建又挂了，谁帮忙看下"}]}'),
+    contextMessage('assistant', '近 100 条消息主要围绕三件事：\n1. 周末活动安排（约 40%），爬山报名 6 人；\n2. 新版面板截图与主题色讨论（约 35%）；\n3. 构建失败排查（约 25%）。', {
+      reasoning: '三条要点已经能从工具结果里概括出来，不需要再调用工具。',
+    }),
+  ]
+
+  const messagesB = [
+    contextMessage('user', '[nickname:同事-K id:qq:10004] 帮我把这句英文润色一下：the build is broke'),
+    contextMessage('assistant', 'The build is broken.'),
+  ]
+
+  const messagesC = [
+    contextMessage('user', '以下是之前的对话摘要：用户要求把项目的构建流程迁移到 Vite 5，已确认使用 pnpm，剩余工作是修复 3 条构建警告并跑通 CI。'),
+  ]
+
+  const detailA = finalizeContextDetail({
+    key: 'g:qq:123456', kind: 'group', target: 'qq:123456',
+    message_count: messagesA.length, created_at: t(86400), updated_at: t(120),
+    resident: true, busy: false, stage: '', pending: 0, subagents: 0, last_active: t(120), plan_mode: false,
+    source: 'live',
+    system: [
+      contextSection('prompt', '静态提示词（含会话 Prompt 覆盖）', prompt),
+      contextSection('skills', '可用技能（available_skills）', skills),
+      contextSection('scene', '场景描述与编排指引', scene),
+    ],
+    messages: messagesA,
+    tools,
+    todo: [
+      { content: '整理群聊近 100 条消息的三条要点', status: 'completed' },
+      { content: '把要点发到群里并 @ 提问者', status: 'in_progress' },
+    ],
+    session_token: '8f3c1d02a7b94e61',
+    last_prompt_tokens: 24160,
+    max_context_tokens: 128000,
+    hint: '实时上下文：系统提示词、消息窗口与工具定义取自驻留内存的会话对象。',
+  })
+
+  const detailB = finalizeContextDetail({
+    key: 'f:qq:10004', kind: 'friend', target: 'qq:10004',
+    message_count: messagesB.length, created_at: t(7200), updated_at: t(8),
+    resident: true, busy: true, stage: '等待模型回复', pending: 1, subagents: 0, last_active: t(8), plan_mode: false,
+    source: 'persisted',
+    system: [
+      contextSection('prompt', '静态提示词（含会话 Prompt 覆盖）', prompt),
+      contextSection('skills', '可用技能（available_skills）', skills),
+      contextSection('scene', '场景描述与编排指引', '\n\n【长期记忆】你拥有跨会话的长期记忆能力……\n\n【消息拆分】需要把回复拆成多条消息时，用单独一行 ||| 作为分隔符……\n\n【当前对话场景】\n你正在与一位用户私聊，对方 ID：qq:10004'),
+    ],
+    messages: messagesB,
+    tools: [],
+    todo: [],
+    session_token: '1a94b7e0ccd34f28',
+    last_prompt_tokens: 0,
+    max_context_tokens: 128000,
+    hint: '会话正在执行请求，本轮消息窗口不可读：这里展示持久化快照，本轮新增内容与工具定义会在回合结束后可见；系统提示词按当前配置重建。',
+  })
+
+  const detailC = finalizeContextDetail({
+    key: 'g:qq:7891011', kind: 'group', target: 'qq:7891011',
+    message_count: messagesC.length, created_at: t(604800), updated_at: t(86400 * 2),
+    resident: false, busy: false, stage: '', pending: 0, subagents: 0, last_active: 0, plan_mode: true,
+    source: 'persisted',
+    system: [
+      contextSection('prompt', '静态提示词（含会话 Prompt 覆盖）', prompt),
+      contextSection('scene', '场景描述与编排指引', '\n\n【任务编排与时间预算】……\n\n【消息拆分】需要把回复拆成多条消息时，用单独一行 ||| 作为分隔符……\n\n【当前对话场景】\n你正在一个群聊中与多位成员对话，会话 ID：qq:7891011'),
+    ],
+    messages: messagesC,
+    tools: [],
+    todo: [],
+    session_token: '5d02ab7f91e64c03',
+    last_prompt_tokens: 3120,
+    max_context_tokens: 128000,
+    hint: '会话未驻留内存（进程重启或闲置回收）：历史来自持久化存储，系统提示词按当前配置重建；工具定义需会话驻留后可见（任意一条消息即可重建会话）。',
+  })
+
+  return [
+    { session: detailA, detail: detailA },
+    { session: detailB, detail: detailB },
+    { session: detailC, detail: detailC },
+  ]
+}
+
+
 const state = {
   config: { ...rebase(seedConfig) },
   presets: [{
@@ -108,6 +319,9 @@ const state = {
   msgLogs: buildMsgLogs(now0),
   queryLogs: buildQueryLogs(now0),
   taskLogs: buildTaskLogs(now0),
+  agentTasks: buildAgentTasks(Math.floor(now0 / 1000)),
+  agentGoals,
+  contexts: buildContextFixtures(Math.floor(now0 / 1000)),
   // 演示：预置 3 个已安装的市场插件（rss 为旧版本 → 显示可更新）
   installed: {},
   marketJob: null,
@@ -245,10 +459,12 @@ function filterQueryLogs(c) {
   const targetId = c.query.get('target_id')
   const sender = c.query.get('sender')
   const kind = c.query.get('kind')
+  const taskId = c.query.get('task_id')
   if (chatType) list = list.filter((x) => x.chat_type === chatType)
   if (targetId) list = list.filter((x) => x.target_id === targetId)
   if (sender) list = list.filter((x) => (x.senders || []).some((s) => String(s).includes(sender)))
   if (kind) list = list.filter((x) => (x.kind || 'chat') === kind)
+  if (taskId) list = list.filter((x) => x.task_id === taskId)
   return list.filter((x) => inRange(x.time, c.query) && hasKeyword({ q: x.query, r: x.reply, e: x.error }, c.query.get('keyword')))
 }
 
@@ -261,6 +477,22 @@ function filterTaskLogs(c) {
   f('task_id', (v) => (x) => x.task_id === v)
   f('status', (v) => (x) => x.status === v)
   return list.filter((x) => inRange(x.trigger_time, c.query) && hasKeyword(x, c.query.get('keyword')))
+}
+
+// 后台任务日志筛选（列表与导出/清除共用）：与面板列表的本地筛选口径一致，
+// 关键词不区分大小写匹配标题 / 任务 ID / 会话键 / 任务指令。
+function filterAgentTasks(c) {
+  let list = state.agentTasks.filter((x) => x.kind !== 'turn')
+  const status = c.query.get('status')
+  const kind = c.query.get('kind')
+  const keyword = (c.query.get('keyword') || '').toLowerCase()
+  if (status) list = list.filter((x) => x.status === status)
+  if (kind) list = list.filter((x) => x.kind === kind)
+  if (keyword) {
+    list = list.filter((x) =>
+      [x.title, x.id, x.session_key, x.prompt].some((s) => (s || '').toLowerCase().includes(keyword)))
+  }
+  return list
 }
 
 const scopeCounts = (entries) => {
@@ -323,7 +555,24 @@ function statusSnapshot() {
     started_at: toLocalIso(new Date(bootAt)),
     uptime_sec: Math.floor((Date.now() - bootAt) / 1000),
     goroutines: 42 + (Math.floor(Date.now() / 5000) % 7),
+    busy_tasks: 0,
+    restart_pending: false,
   }
+}
+
+// 演示模式没有真实进程重启：始终返回空闲状态
+const demoRestartStatus = {
+  boot: 'demo-boot',
+  pid: 1,
+  pending: false,
+  source: '',
+  reason: '',
+  started_at: 0,
+  timeout_sec: 0,
+  remaining_sec: -1,
+  forced: false,
+  busy: 0,
+  items: [],
 }
 
 function marketPluginsList() {
@@ -570,12 +819,40 @@ const routes = [
     },
   },
 
+  {
+    m: 'GET', re: /^\/api\/agent-tasks$/, h: (c) => {
+      const raw = parseInt(c.query.get('limit') || '100', 10)
+      const limit = Math.max(1, Math.min(500, Number.isFinite(raw) ? raw : 100))
+      return state.agentTasks.slice(0, limit)
+    },
+  },
+  {
+    m: 'GET', re: /^\/api\/agent-tasks\/export$/, h: (c) => {
+      const items = filterAgentTasks(c)
+      return { exported_at: new Date().toISOString(), total: items.length, items }
+    },
+  },
+  {
+    m: 'DELETE', re: /^\/api\/agent-tasks$/, h: (c) => {
+      // 与真实后端一致：只清除已结束的任务，运行中/排队中的任务保留
+      const finished = new Set(['completed', 'failed', 'timeout', 'cancelled', 'interrupted'])
+      const drop = new Set(filterAgentTasks(c).filter((x) => finished.has(x.status)).map((x) => x.id))
+      const before = state.agentTasks.length
+      state.agentTasks = state.agentTasks.filter((x) => !drop.has(x.id))
+      const removed = before - state.agentTasks.length
+      addOpLog('system', 'agent_task_clear', `面板清除后台任务日志 ${removed} 条`)
+      return { ok: true, removed }
+    },
+  },
+  { m: 'GET', re: /^\/api\/agent-goals$/, h: () => state.agentGoals },
+
   // 状态 / 系统
   { m: 'GET', re: /^\/api\/status$/, h: statusSnapshot },
   { m: 'GET', re: /^\/api\/host$/, h: () => hostSnapshot() },
   { m: 'GET', re: /^\/api\/plugins$/, h: () => plugins },
   { m: 'GET', re: /^\/api\/balance$/, h: () => ({ ...rebase(seedBalance), updated_at: toLocalIso(new Date(Date.now() - 120_000)) }) },
-  { m: 'POST', re: /^\/api\/restart$/, h: () => { addOpLog('system', 'restart', '面板请求重启 Bot，IP: 127.0.0.1'); return { ok: true } } },
+  { m: 'POST', re: /^\/api\/restart$/, h: () => { addOpLog('system', 'restart', '面板请求重启 Bot，IP: 127.0.0.1'); return { ok: true, pending: false, busy: 0, status: demoRestartStatus } } },
+  { m: 'GET', re: /^\/api\/restart\/status$/, h: () => demoRestartStatus },
 
   // 通讯录
   { m: 'GET', re: /^\/api\/contact\/sources$/, h: () => contactSources },
@@ -755,6 +1032,17 @@ const routes = [
       return { ok: true }
     },
   },
+  {
+    m: 'POST', re: /^\/api\/memory\/batch-delete$/, h: (c) => {
+      const b = c.body || {}
+      const ids = new Set(b.ids || [])
+      const before = state.memories.length
+      state.memories = state.memories.filter((x) => !(x.scope === b.scope && ids.has(x.id)))
+      const deleted = before - state.memories.length
+      addOpLog('memory', 'memory_delete', `面板批量删除记忆 ${b.scope}/${deleted} 条`)
+      return { ok: true, deleted }
+    },
+  },
 
   // Agent 团队
   { m: 'GET', re: /^\/api\/team\/roles$/, h: () => teamRoles },
@@ -810,15 +1098,6 @@ const routes = [
     },
   },
   {
-    m: 'POST', re: /^\/api\/knowledge\/import-url$/, h: (c) => {
-      const b = c.body || {}
-      const entry = { scope: b.scope, id: hexId(), title: '网页导入的文档', content: `（演示环境不真实抓取网页。原始 URL：${b.url}）\n\n导入的正文会保存到这里，作为知识库检索的语料。`, tags: [], source: `url:${b.url}`, created_at: toLocalIso(new Date()) }
-      state.knowledge.unshift(entry)
-      addOpLog('knowledge', 'knowledge_import', `面板从 URL 导入知识库文档 ${entry.scope}/${entry.id}`)
-      return { ok: true, id: entry.id }
-    },
-  },
-  {
     m: 'PUT', re: /^\/api\/knowledge$/, h: (c) => {
       const b = c.body || {}
       const entry = state.knowledge.find((x) => x.scope === b.scope && x.id === b.id)
@@ -832,6 +1111,17 @@ const routes = [
       const scope = c.query.get('scope'), id = c.query.get('id')
       state.knowledge = state.knowledge.filter((x) => !(x.scope === scope && x.id === id))
       return { ok: true }
+    },
+  },
+  {
+    m: 'POST', re: /^\/api\/knowledge\/batch-delete$/, h: (c) => {
+      const b = c.body || {}
+      const ids = new Set(b.ids || [])
+      const before = state.knowledge.length
+      state.knowledge = state.knowledge.filter((x) => !(x.scope === b.scope && ids.has(x.id)))
+      const deleted = before - state.knowledge.length
+      addOpLog('knowledge', 'knowledge_delete', `面板批量删除知识库文档 ${b.scope}/${deleted} 篇`)
+      return { ok: true, deleted }
     },
   },
 
@@ -1014,6 +1304,80 @@ const routes = [
     m: 'POST', re: /^\/api\/chatconsole\/sessions\/([^/]+)\/stop$/, h: (c) => {
       chatConsoleStop(decodeURIComponent(c.params[0]))
       return { ok: true }
+    },
+  },
+
+  // 上下文管理（按会话查看完整 AI 上下文，支持清空 / 删除 / 导出）
+  { m: 'GET', re: /^\/api\/contexts$/, h: () => ({ items: state.contexts.map((x) => x.session) }) },
+  {
+    m: 'GET', re: /^\/api\/contexts\/detail$/, h: (c) => {
+      const key = c.query.get('key') || ''
+      const found = state.contexts.find((x) => x.session.key === key)
+      if (!found) return { status: 404, body: { error: '会话不存在或已无上下文：' + key } }
+      return found.detail
+    },
+  },
+  {
+    m: 'GET', re: /^\/api\/contexts\/export$/, h: (c) => {
+      const raw = c.query.get('keys') || ''
+      const keys = raw ? raw.split(',').filter(Boolean) : null
+      const items = state.contexts.filter((x) => !keys || keys.includes(x.session.key)).map((x) => x.detail)
+      const scope = keys ? `${keys.length} 个会话` : '全部会话'
+      addOpLog('system', 'context_export', `面板导出上下文（${scope}，${items.length} 份）`)
+      const stamp = new Date()
+      const pad = (n) => String(n).padStart(2, '0')
+      const name = `aniabot-contexts-${stamp.getFullYear()}${pad(stamp.getMonth() + 1)}${pad(stamp.getDate())}-${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}.json`
+      return {
+        status: 200,
+        body: JSON.stringify({ exported_at: toLocalIso(stamp), total: items.length, items }, null, 2),
+        headers: { 'Content-Disposition': `attachment; filename="${name}"` },
+      }
+    },
+  },
+  {
+    m: 'POST', re: /^\/api\/contexts\/clear$/, h: (c) => {
+      const b = c.body || {}
+      if (!b.all && (!Array.isArray(b.keys) || b.keys.length === 0)) {
+        return { status: 400, body: { error: '请指定要清空的会话（keys）或传 all=true' } }
+      }
+      const targets = b.all ? state.contexts.map((x) => x.session.key) : [...new Set(b.keys.filter(Boolean))]
+      if (targets.length > 500) return { status: 400, body: { error: '单次最多处理 500 个会话' } }
+      const failed = []
+      let cleared = 0
+      let terminated = 0
+      for (const key of targets) {
+        const found = state.contexts.find((x) => x.session.key === key)
+        if (!found) {
+          failed.push({ key, error: '会话不存在或已无上下文' })
+          continue
+        }
+        if (found.session.busy && !b.terminate) {
+          failed.push({ key, error: '会话正在执行请求，需确认终止后才能操作' })
+          continue
+        }
+        if (found.session.busy) terminated++
+        state.contexts = state.contexts.filter((x) => x.session.key !== key)
+        cleared++
+      }
+      if (cleared > 0) {
+        addOpLog('system', b.all ? 'context_clear_all' : 'context_clear', `面板清空会话上下文（${cleared} 个会话，终止 ${terminated} 个请求）`)
+      }
+      return { ok: failed.length === 0, cleared, terminated, failed }
+    },
+  },
+  {
+    m: 'DELETE', re: /^\/api\/contexts$/, h: (c) => {
+      const key = c.query.get('key') || ''
+      if (!key) return { status: 400, body: { error: '缺少 key 参数' } }
+      const found = state.contexts.find((x) => x.session.key === key)
+      if (!found) return { status: 404, body: { error: '会话不存在或已无上下文：' + key } }
+      const terminate = ['1', 'true', 'yes'].includes((c.query.get('terminate') || '').toLowerCase())
+      if (found.session.busy && !terminate) {
+        return { status: 409, body: { error: '会话正在执行请求，需确认终止后才能操作' } }
+      }
+      state.contexts = state.contexts.filter((x) => x.session.key !== key)
+      addOpLog('system', 'context_delete', `面板删除会话 ${key}`)
+      return { ok: true, key, deleted: true, terminated: Boolean(found.session.busy && terminate) }
     },
   },
 

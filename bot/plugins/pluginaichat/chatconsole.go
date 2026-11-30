@@ -22,6 +22,7 @@ import (
 	"github.com/jeanhua/AniaBot/common/bot"
 	"github.com/jeanhua/AniaBot/common/plugininfo"
 	"github.com/jeanhua/AniaBot/common/storage"
+	"github.com/jeanhua/AniaBot/common/workstate"
 )
 
 // 试聊室：把聊天搬到面板上，管理员直接在 Web 控制面板里和 AI 对话做测试。
@@ -118,6 +119,31 @@ func newChatConsoleManager(p *AIChatPlugin) *chatConsoleManager {
 // chatConsoleHistoryKey 试聊会话在对话历史表中的 session_id。
 func chatConsoleHistoryKey(id string) string {
 	return chatConsoleHistoryPrefix + id
+}
+
+// panelHeaderScope 面板试聊会话的请求头占位符取值来源：token 按面板历史键
+// （panelchat:ID）隔离，不与线上同名会话共用；绑定真实会话时 ${session_id}
+// 用目标 ID，通用试聊用面板会话 ID。
+func panelHeaderScope(s *chatConsoleSession) headerScope {
+	scope := headerScope{
+		key:         chatConsoleHistoryKey(s.info.ID),
+		sessionID:   s.info.ID,
+		sessionType: "panel",
+	}
+	var sessionType string
+	switch s.info.TargetKind {
+	case plugininfo.ChatConsoleTargetGroup:
+		sessionType = "group"
+	case plugininfo.ChatConsoleTargetFriend:
+		sessionType = "friend"
+	}
+	if sessionType != "" {
+		scope.sessionType = sessionType
+		if targetID := strings.TrimSpace(s.info.TargetID); targetID != "" {
+			scope.sessionID = targetID
+		}
+	}
+	return scope
 }
 
 // load 启动时回放会话索引与各会话转录；正在生成中的消息归一化为「进程重启中断」。
@@ -338,6 +364,8 @@ func (m *chatConsoleManager) clearChatHistory(s *chatConsoleSession) {
 	if err := chat.ClearHistory(ctx); err != nil {
 		m.logger.Error("清空试聊上下文失败", "session", s.info.ID, "error", err.Error())
 	}
+	// 新会话：换新会话 token（${session} 请求头随新对话改变）
+	m.plugin.renewSessionToken(chatConsoleHistoryKey(s.info.ID))
 	chat.ClearDynamicTools()
 }
 
@@ -468,6 +496,9 @@ func (m *chatConsoleManager) send(id, text string) error {
 func (m *chatConsoleManager) run(ctx context.Context, cancel context.CancelFunc, s *chatConsoleSession, input, raw string, asstSeq int64, timeout time.Duration) {
 	p := m.plugin
 	start := time.Now()
+	// 登记为进行中的 AI 请求：重启前等待试聊回复生成完成
+	endWork := workstate.Begin(workstate.KindConsole, "面板试聊「"+s.info.Title+"」")
+	defer endWork()
 	// rec 是本轮 Query 日志记录；持久化不支持 SQL 等情况下为 nil（只回显转录）
 	var rec *queryRecorder
 	defer func() {
@@ -493,7 +524,7 @@ func (m *chatConsoleManager) run(ctx context.Context, cancel context.CancelFunc,
 		m.finish(s, asstSeq, "", aichat.TokenUsage{}, err, timeout, start)
 		return
 	}
-	opts := p.buildChatOptions()
+	opts := p.buildBackgroundChatOptions()
 	opts.PreToolGate = m.preToolGate(s)
 	opts.PersistUserText = raw
 	opts.OnStreamDelta = func(delta string) { m.onStreamDelta(s, asstSeq, delta) }
@@ -558,6 +589,7 @@ func (m *chatConsoleManager) ensureChat(s *chatConsoleSession) (*aichat.ChatBot,
 	if p.historyDB != nil {
 		historyStore = newSQLHistoryStore(p.historyDB, chatConsoleHistoryKey(s.info.ID), p.Logger)
 	}
+	scope := panelHeaderScope(s)
 	chat, err := aichat.NewChatBot(
 		p.cfg.BaseURL,
 		p.cfg.APIKey,
@@ -566,8 +598,8 @@ func (m *chatConsoleManager) ensureChat(s *chatConsoleSession) (*aichat.ChatBot,
 		p.cfg.MaxContextTokens,
 		executor,
 		historyStore,
-		aichat.WithClientOptions(append(p.llmClientOptions(), aichat.WithAPIFormat(p.cfg.APIFormat))...),
-		aichat.WithCompressorClient(p.buildCompressorClient()),
+		aichat.WithClientOptions(append(p.llmClientOptionsFor(scope), aichat.WithAPIFormat(p.cfg.APIFormat))...),
+		aichat.WithCompressorClient(p.buildCompressorClient(scope)),
 		aichat.WithScenePrompt(scene),
 	)
 	if err != nil {
@@ -602,12 +634,14 @@ func (m *chatConsoleManager) systemPrompt(s *chatConsoleSession) string {
 	return p.getPromptForID(parseQID(s.info.TargetID), s.info.TargetKind == plugininfo.ChatConsoleTargetGroup)
 }
 
-// scenePrompt 生成场景描述：绑定真实会话时与线上一致（有平台外观时补充群名/人数），
-// 通用试聊则说明这是面板内的对话测试。
+// scenePrompt 生成场景段（固定指引 + 场景描述）：绑定真实会话时与线上一致
+// （有平台外观时补充群名/人数），通用试聊则说明这是面板内的对话测试。
+// 面板试聊的回复只渲染在面板里、发不出真实 @ 段，因此不注入【@ 指引】。
 func (m *chatConsoleManager) scenePrompt(s *chatConsoleSession) string {
 	p := m.plugin
+	guides := p.buildGuidePrompt(guideOptions{reply: true})
 	if s.info.TargetKind == plugininfo.ChatConsoleTargetTest {
-		return "\n\n【当前对话场景】\n你正在 Web 控制面板的「试聊室」中与管理员一对一对话，用于测试你的回复效果。" +
+		return guides + "\n\n【当前对话场景】\n你正在 Web 控制面板的「试聊室」中与管理员一对一对话，用于测试你的回复效果。" +
 			"本会话不绑定任何群聊/私聊，没有平台专属工具（主动发消息、看群成员等）与历史消息工具，只能使用基础工具。" +
 			"\n用户消息以 [nickname:昵称 id:用户ID] 开头，这里的 id 固定为 0（面板管理员）。"
 	}
@@ -620,7 +654,7 @@ func (m *chatConsoleManager) scenePrompt(s *chatConsoleSession) string {
 			b = fb
 		}
 	}
-	return p.buildScenePrompt(b, qid, isGroup)
+	return guides + p.buildScenePrompt(b, qid, isGroup)
 }
 
 // userInput 构造发给模型的用户消息：与线上一致带发送者前缀，保持提示词约定不变。
@@ -693,6 +727,9 @@ func (m *chatConsoleManager) callbacks(ctx context.Context, s *chatConsoleSessio
 	}
 	// 本地图片读取（多模态主模型 / 备用识别模型）与线上一致可用
 	m.plugin.attachLocalImageCallback(&cbs, ctx, &loaded, nil)
+	// 工具结果长度治理：试聊使用独立会话目录（与线上会话隔离），
+	// handle 只能在本次试聊中读回
+	m.plugin.attachToolResultLimit(&cbs, chatConsoleHistoryKey(s.info.ID))
 	return cbs
 }
 
@@ -881,7 +918,9 @@ func (m *chatConsoleManager) finish(s *chatConsoleSession, seq int64, resp strin
 		}
 		return
 	}
-	final := strings.TrimSpace(resp)
+	// 面板发不出真实 @ 段：[at:id:…] 占位符先从展示文本里剥掉，不把内部格式
+	// 露给管理员；剥完为空时按「没有文字回复」兜底，避免空白气泡。
+	final := strings.TrimSpace(stripReplyAt(resp))
 	if final == "" {
 		// 纯工具回合（例如只发图片/文件）没有文字回复，给一条说明避免空白气泡
 		if len(msg.Attachments) > 0 || msg.ToolCallsTotal > 0 {

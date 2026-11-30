@@ -180,6 +180,13 @@ type MemorySource interface {
 	MemoryDelete(scope, id string) error
 }
 
+// MemoryBatchDeleteSource 可选接口：在 MemorySource 之外提供多选批量删除能力。
+// 插件未实现时面板逐条调用 MemoryDelete 回退，功能仍可用（只是多几次写入）。
+type MemoryBatchDeleteSource interface {
+	// MemoryDeleteMany 删除指定 scope 下的多条记忆，返回实际删除条数
+	MemoryDeleteMany(scope string, ids []string) (int, error)
+}
+
 // QuotaSource 可选接口：插件实现后，面板「配额管理」页可查看每日 Token 用量
 // 并清零（当前由 AI 对话插件实现）。改动即时生效，无需重启。
 type QuotaSource interface {
@@ -218,7 +225,7 @@ type QueryLogSource interface {
 }
 
 // KnowledgeBaseSource 可选接口：插件实现后，面板「知识库」页可对其知识库文档
-// 做列表 / 新增 / 编辑 / 删除 / URL 导入（当前由 AI 对话插件实现）。改动即时生效，无需重启。
+// 做列表 / 新增 / 编辑 / 删除（当前由 AI 对话插件实现）。改动即时生效，无需重启。
 type KnowledgeBaseSource interface {
 	// KnowledgeScopes 返回已有知识库的作用域列表及各自文档条数
 	KnowledgeScopes() []plugininfo.KnowledgeScopeInfo
@@ -230,8 +237,13 @@ type KnowledgeBaseSource interface {
 	KnowledgeUpdate(up plugininfo.KnowledgeDocUpsert) error
 	// KnowledgeDelete 按 ID 删除一条文档
 	KnowledgeDelete(scope, id string) error
-	// KnowledgeImportURL 抓取网页正文导入知识库，返回生成的 ID
-	KnowledgeImportURL(scope, url string) (string, error)
+}
+
+// KnowledgeBatchDeleteSource 可选接口：在 KnowledgeBaseSource 之外提供多选批量
+// 删除能力。插件未实现时面板逐条调用 KnowledgeDelete 回退，功能仍可用。
+type KnowledgeBatchDeleteSource interface {
+	// KnowledgeDeleteMany 删除指定 scope 下的多篇文档，返回实际删除条数
+	KnowledgeDeleteMany(scope string, ids []string) (int, error)
 }
 
 // Options 面板依赖。
@@ -260,10 +272,15 @@ type Options struct {
 	Teams               TeamSource                                                               // Agent 团队管理（可为 nil）
 	Quota               QuotaSource                                                              // 每日 Token 配额管理（可为 nil）
 	ChatConsole         ChatConsoleSource                                                        // 面板试聊室（面板内直接与 AI 对话测试，可为 nil）
+	Contexts            ContextSource                                                            // 会话上下文管理（查看/清空/删除/导出，可为 nil）
 	Marketplace         *marketplace.Service                                                     // 插件市场服务（可为 nil）
 	QueryLogs           func(f querylog.Filter) []querylog.Entry                                 // AI Query 日志（可为 nil）
 	QueryLogsStats      func(f querylog.Filter) []querylog.StatRow                               // Query 日志的轻量统计行（可为 nil）
 	QueryLogsClear      func(f querylog.Filter) int                                              // 清除 AI Query 日志（可为 nil）
+	AgentTasks          func(limit int) []AgentTaskView                                          // AI 后台任务注册表（新在前，可为 nil）
+	AgentTasksExport    func(f plugininfo.AgentTaskFilter) []AgentTaskView                       // 后台任务日志导出（可为 nil）
+	AgentTasksClear     func(f plugininfo.AgentTaskFilter) int                                   // 清除已结束的后台任务日志（可为 nil）
+	AgentGoals          func() []AgentGoalView                                                   // 当前 active 的会话目标（可为 nil）
 	ConsoleLogs         func(limit int, beforeID uint64) []consollog.Entry                       // 控制台日志（slog + log 输出，可为 nil）
 	QRLogins            []QRLoginChannel                                                         // 支持扫码登录的平台适配器（如微信；可为 nil）
 	Logger              *slog.Logger
@@ -346,6 +363,10 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/tokenstats", s.requireAuth(http.HandlerFunc(s.handleTokenStats)))
 	s.mux.Handle("GET /api/balance", s.requireAuth(http.HandlerFunc(s.handleBalance)))
 	s.mux.Handle("GET /api/tokenstats/detail", s.requireAuth(http.HandlerFunc(s.handleTokenStatsDetail)))
+	s.mux.Handle("GET /api/agent-tasks", s.requireAuth(http.HandlerFunc(s.handleAgentTasks)))
+	s.mux.Handle("GET /api/agent-tasks/export", s.requireAuth(http.HandlerFunc(s.handleAgentTasksExport)))
+	s.mux.Handle("DELETE /api/agent-tasks", s.requireAuth(http.HandlerFunc(s.handleAgentTasksClear)))
+	s.mux.Handle("GET /api/agent-goals", s.requireAuth(http.HandlerFunc(s.handleAgentGoals)))
 	s.mux.Handle("GET /api/clocks", s.requireAuth(http.HandlerFunc(s.handleClockList)))
 	s.mux.Handle("POST /api/clocks", s.requireAuth(http.HandlerFunc(s.handleClockCreate)))
 	s.mux.Handle("PUT /api/clocks/{id}", s.requireAuth(http.HandlerFunc(s.handleClockUpdate)))
@@ -360,6 +381,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /api/memory", s.requireAuth(http.HandlerFunc(s.handleMemoryCreate)))
 	s.mux.Handle("PUT /api/memory", s.requireAuth(http.HandlerFunc(s.handleMemoryUpdate)))
 	s.mux.Handle("DELETE /api/memory", s.requireAuth(http.HandlerFunc(s.handleMemoryDelete)))
+	s.mux.Handle("POST /api/memory/batch-delete", s.requireAuth(http.HandlerFunc(s.handleMemoryBatchDelete)))
 
 	s.mux.Handle("GET /api/team/roles", s.requireAuth(http.HandlerFunc(s.handleTeamRoles)))
 	s.mux.Handle("GET /api/team/scopes", s.requireAuth(http.HandlerFunc(s.handleTeamScopes)))
@@ -374,13 +396,15 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /api/knowledge", s.requireAuth(http.HandlerFunc(s.handleKnowledgeCreate)))
 	s.mux.Handle("PUT /api/knowledge", s.requireAuth(http.HandlerFunc(s.handleKnowledgeUpdate)))
 	s.mux.Handle("DELETE /api/knowledge", s.requireAuth(http.HandlerFunc(s.handleKnowledgeDelete)))
-	s.mux.Handle("POST /api/knowledge/import-url", s.requireAuth(http.HandlerFunc(s.handleKnowledgeImportURL)))
+	s.mux.Handle("POST /api/knowledge/batch-delete", s.requireAuth(http.HandlerFunc(s.handleKnowledgeBatchDelete)))
 	s.mux.Handle("GET /api/qrlogin/sources", s.requireAuth(http.HandlerFunc(s.handleQRLoginSources)))
 	s.mux.Handle("POST /api/qrlogin/{platform}/start", s.requireAuth(http.HandlerFunc(s.handleQRLoginStart)))
 	s.mux.Handle("GET /api/qrlogin/{platform}/status", s.requireAuth(http.HandlerFunc(s.handleQRLoginStatus)))
 	s.mux.Handle("POST /api/qrlogin/{platform}/verify", s.requireAuth(http.HandlerFunc(s.handleQRLoginVerify)))
 	s.mux.Handle("POST /api/restart", s.requireAuth(http.HandlerFunc(s.handleRestart)))
+	s.mux.Handle("GET /api/restart/status", s.requireAuth(http.HandlerFunc(s.handleRestartStatus)))
 	s.registerChatConsoleRoutes()
+	s.registerContextRoutes()
 	s.mux.Handle("GET /api/update/info", s.requireAuth(http.HandlerFunc(s.handleUpdateInfo)))
 	s.mux.Handle("POST /api/update/start", s.requireAuth(http.HandlerFunc(s.handleUpdateStart)))
 	s.mux.Handle("GET /api/update/status", s.requireAuth(http.HandlerFunc(s.handleUpdateStatus)))
@@ -760,6 +784,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		adapters = s.opt.AdapterStatuses()
 	}
 	uptime := time.Since(s.opt.Bot.StartTime())
+	restartState := sysrestart.RestartState()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"uptime_sec":        int64(uptime.Seconds()),
 		"started_at":        s.opt.Bot.StartTime().Format(time.RFC3339),
@@ -770,6 +795,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"plugin_count":      len(s.opt.Bot.GetPluginList()),
 		"cocobot_version":   version.CocoVersion,
 		"framework_version": version.DisplayFrameworkVersion(),
+		"busy_tasks":        restartState.Busy,
+		"restart_pending":   restartState.Pending,
 	})
 }
 
@@ -1369,6 +1396,7 @@ func parseQueryLogFilter(r *http.Request) (querylog.Filter, string) {
 		TargetID: q.Get("target_id"),
 		Sender:   q.Get("sender"),
 		Keyword:  q.Get("keyword"),
+		TaskID:   q.Get("task_id"),
 	}
 	if f.Kind != "" && f.Kind != querylog.KindChat && f.Kind != querylog.KindProactive {
 		return f, "kind 仅支持 chat / proactive"
@@ -1403,8 +1431,9 @@ func parseQueryLogFilter(r *http.Request) (querylog.Filter, string) {
 // handleQueryLogs 按条件分页查询 AI Query 日志（新在前）。
 // 支持查询参数：kind（chat / proactive，主动互动与普通对话区分）、
 // chat_type（group/friend/panel，panel 为面板试聊）、target_id（群号/QQ）、
-// sender（触发人 QQ）、start / end（RFC3339 或 datetime-local 格式）、
-// keyword（匹配用户输入）、limit（每页条数，默认 50，最大 200）、
+// sender（触发人 QQ）、keyword（匹配用户输入）、task_id（关联的后台任务 ID，
+// 供「后台任务」页跳转定位）、start / end（RFC3339 或 datetime-local 格式）、
+// limit（每页条数，默认 50，最大 200）、
 // before（分页游标：仅返回比该日志 ID 更旧的记录）。
 // 响应：{"items": [...], "has_more": bool}。
 func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request) {
@@ -1930,6 +1959,71 @@ func (s *Server) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// batchDeleteRequest 是批量删除的请求体（记忆 / 知识库共用），ids 为同 scope 下的条目 ID。
+type batchDeleteRequest struct {
+	Scope string   `json:"scope"`
+	IDs   []string `json:"ids"`
+}
+
+// deleteEach 逐条执行删除（数据源未实现批量接口时的回退），返回成功条数与首个错误。
+// 不存在的条目（并发删除、列表滞后）跳过；只有一条都没删掉且出现错误时才返回该错误
+// （如功能未启用），避免把「已删除一部分」误报为整体失败。
+func deleteEach(ids []string, del func(id string) error) (int, error) {
+	deleted := 0
+	var firstErr error
+	for _, id := range ids {
+		if err := del(id); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		deleted++
+	}
+	if deleted == 0 && firstErr != nil {
+		return 0, firstErr
+	}
+	return deleted, nil
+}
+
+// handleMemoryBatchDelete 批量删除多条记忆（body: {"scope":"g:123","ids":["a","b"]}）。
+func (s *Server) handleMemoryBatchDelete(w http.ResponseWriter, r *http.Request) {
+	if s.opt.Memories == nil {
+		writeError(w, http.StatusNotFound, "记忆功能未启用")
+		return
+	}
+	var req batchDeleteRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(req.Scope) == "" {
+		writeError(w, http.StatusBadRequest, "scope 不能为空")
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeError(w, http.StatusBadRequest, "ids 不能为空")
+		return
+	}
+	deleted, err := deleteMemories(s.opt.Memories, req.Scope, req.IDs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	oplog.Record(oplog.CategoryMemory, "memory_delete",
+		fmt.Sprintf("面板批量删除记忆 %s/%d 条", req.Scope, deleted))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+}
+
+// deleteMemories 批量删除记忆：数据源实现 MemoryBatchDeleteSource 时一次删除，
+// 否则逐条调用 MemoryDelete 回退（兼容只实现基础接口的插件）。
+func deleteMemories(src MemorySource, scope string, ids []string) (int, error) {
+	if batch, ok := src.(MemoryBatchDeleteSource); ok {
+		return batch.MemoryDeleteMany(scope, ids)
+	}
+	return deleteEach(ids, func(id string) error { return src.MemoryDelete(scope, id) })
+}
+
 // ---- team handlers（Agent 团队管理） ----
 
 // handleTeamRoles 返回预置团队成员角色列表（功能未启用时返回空数组）。
@@ -2114,33 +2208,74 @@ func (s *Server) handleKnowledgeDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// handleKnowledgeImportURL 抓取网页正文导入知识库。
-func (s *Server) handleKnowledgeImportURL(w http.ResponseWriter, r *http.Request) {
+// handleKnowledgeBatchDelete 批量删除多篇知识库文档
+// （body: {"scope":"global","ids":["a","b"]}）。
+func (s *Server) handleKnowledgeBatchDelete(w http.ResponseWriter, r *http.Request) {
 	if s.opt.Knowledge == nil {
 		writeError(w, http.StatusNotFound, "知识库功能未启用")
 		return
 	}
-	var req plugininfo.KnowledgeImportURLRequest
+	var req batchDeleteRequest
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	id, err := s.opt.Knowledge.KnowledgeImportURL(req.Scope, req.URL)
+	if strings.TrimSpace(req.Scope) == "" {
+		writeError(w, http.StatusBadRequest, "scope 不能为空")
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeError(w, http.StatusBadRequest, "ids 不能为空")
+		return
+	}
+	deleted, err := deleteKnowledgeDocs(s.opt.Knowledge, req.Scope, req.IDs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	oplog.Record(oplog.CategoryKnowledge, "knowledge_import", "面板从 URL 导入知识库文档 "+req.Scope+"/"+id+": "+req.URL)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+	oplog.Record(oplog.CategoryKnowledge, "knowledge_delete",
+		fmt.Sprintf("面板批量删除知识库文档 %s/%d 篇", req.Scope, deleted))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
 }
 
-// handleRestart 自重启 Bot：先响应请求，再延迟以相同命令行参数重启进程。
-// 配置修改随之生效；面板会话持久化在数据库中，重启后无需重新登录。
+// deleteKnowledgeDocs 批量删除知识库文档：数据源实现 KnowledgeBatchDeleteSource
+// 时一次删除，否则逐条调用 KnowledgeDelete 回退（兼容只实现基础接口的插件）。
+func deleteKnowledgeDocs(src KnowledgeBaseSource, scope string, ids []string) (int, error) {
+	if batch, ok := src.(KnowledgeBatchDeleteSource); ok {
+		return batch.KnowledgeDeleteMany(scope, ids)
+	}
+	return deleteEach(ids, func(id string) error { return src.KnowledgeDelete(scope, id) })
+}
+
+// handleRestart 自重启 Bot：立即响应请求，后台走优雅重启（以相同命令行参数
+// 重启进程）。配置修改随之生效；面板会话持久化在数据库中，重启后无需重新登录。
+//
+// 默认等待正在处理的消息 / AI 请求 / 后台任务结束（上限由
+// bot.restart_wait_timeout_sec 控制），期间面板可查看进行中的任务并强制重启；
+// 请求体 {"force": true} 表示立即强制重启。
 func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
-	oplog.Record(oplog.CategorySystem, "restart", "面板请求重启 Bot，IP: "+clientIP(r))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		sysrestart.Self(s.opt.Logger)
-	}()
+	var req struct {
+		Force bool `json:"force"`
+	}
+	_ = readJSON(r, &req) // 请求体可省略
+
+	if req.Force {
+		oplog.Record(oplog.CategorySystem, "restart", "面板强制重启 Bot，IP: "+clientIP(r))
+		st := sysrestart.ForceRestart(s.opt.Logger)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "forced": true, "status": st})
+		return
+	}
+	st := sysrestart.RequestRestart(s.opt.Logger, sysrestart.RestartOptions{
+		Source: "panel",
+		Reason: "面板重启",
+	})
+	oplog.Record(oplog.CategorySystem, "restart",
+		fmt.Sprintf("面板请求重启 Bot（等待 %d 个进行中的任务完成），IP: %s", st.Busy, clientIP(r)))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": st.Pending, "busy": st.Busy, "status": st})
+}
+
+// handleRestartStatus 返回重启等待状态与进行中任务快照（面板轮询）。
+// 即使没有等待中的重启，也返回当前进行中的任务数，供总览页展示。
+func (s *Server) handleRestartStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, sysrestart.RestartState())
 }

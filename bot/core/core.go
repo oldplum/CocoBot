@@ -33,6 +33,7 @@ import (
 	"github.com/jeanhua/AniaBot/common/pluginconfig"
 	"github.com/jeanhua/AniaBot/common/plugininfo"
 	"github.com/jeanhua/AniaBot/common/storage"
+	"github.com/jeanhua/AniaBot/common/workstate"
 	"github.com/robfig/cron/v3"
 	"github.com/spf13/viper"
 )
@@ -98,7 +99,7 @@ const (
 	msgEventMaxTimeoutSec = 86400
 )
 
-// msgEventTimeout 单条消息事件（如一次 AI 回复）的处理超时：取面板配置
+// msgEventTimeout 单条消息在插件链中的处理超时：取面板配置
 // bot.msg_event_timeout_sec，缺失/非法时兜底 MsgEventTimeout（5 分钟）。
 // 每次事件读取，配置在重启后随 viper 快照生效。
 func (ania *AniaBot) msgEventTimeout() time.Duration {
@@ -342,6 +343,13 @@ func (ania *AniaBot) Run() {
 		ania.cfg = cs.ToViper()
 	}
 
+	// 重启等待上限：面板重启、/reboot、自动更新与插件市场在重启前最多等待
+	// 多久让进行中的消息 / AI 请求完成（0 = 一直等待）。配置改动本身要重启才生效，
+	// 所以启动时下发一次即可。
+	if ania.cfg != nil && ania.cfg.IsSet("bot.restart_wait_timeout_sec") {
+		sysrestart.SetDefaultWaitTimeout(time.Duration(ania.cfg.GetInt("bot.restart_wait_timeout_sec")) * time.Second)
+	}
+
 	// 适配器：按注册表创建（各平台包 init() 中 adapter.Register，以
 	// bot.platform.<name>.enable 开关启用）。创建早于插件 Start，
 	// 保证 setup_pending 期间插件调用发送接口时适配器已就绪。
@@ -532,9 +540,18 @@ func (ania *AniaBot) startAdminPanel() {
 	var teamSrc adminpanel.TeamSource
 	var quotaSrc adminpanel.QuotaSource
 	var chatConsoleSrc adminpanel.ChatConsoleSource
+	// 面板「上下文管理」页数据源：插件实现 adminpanel.ContextSource 时收集
+	// （当前由 AI 对话插件提供，读取各会话的系统提示词 / 消息历史 / 工具定义）
+	var contextSrc adminpanel.ContextSource
 	var queryLogFn func(f querylog.Filter) []querylog.Entry
 	var queryLogStatsFn func(f querylog.Filter) []querylog.StatRow
 	var queryLogClearFn func(f querylog.Filter) int
+	// 面板「后台任务」页数据源：插件实现 adminpanel.TaskSource / GoalSource 时收集
+	// （当前由 AI 对话插件提供，读取任务注册表与 active 会话目标）。
+	var agentTasksFn func(limit int) []adminpanel.AgentTaskView
+	var agentTasksExportFn func(f plugininfo.AgentTaskFilter) []adminpanel.AgentTaskView
+	var agentTasksClearFn func(f plugininfo.AgentTaskFilter) int
+	var agentGoalsFn func() []adminpanel.AgentGoalView
 	for _, p := range ania.plugins {
 		if src, ok := p.(adminpanel.TaskLogSource); ok {
 			taskLogFn = src.TaskLogQuery
@@ -578,10 +595,23 @@ func (ania *AniaBot) startAdminPanel() {
 		if src, ok := p.(adminpanel.ChatConsoleSource); ok {
 			chatConsoleSrc = src
 		}
+		if src, ok := p.(adminpanel.ContextSource); ok {
+			contextSrc = src
+		}
 		if src, ok := p.(adminpanel.QueryLogSource); ok {
 			queryLogFn = src.QueryLogRecent
 			queryLogStatsFn = src.QueryLogStats
 			queryLogClearFn = src.QueryLogClear
+		}
+		if src, ok := p.(adminpanel.TaskSource); ok {
+			agentTasksFn = src.AgentTasks
+		}
+		if src, ok := p.(adminpanel.TaskAdminSource); ok {
+			agentTasksExportFn = src.AgentTasksExport
+			agentTasksClearFn = src.AgentTasksClear
+		}
+		if src, ok := p.(adminpanel.GoalSource); ok {
+			agentGoalsFn = src.AgentGoals
 		}
 		if taskLogFn != nil && clockSrc != nil && msgLogFn != nil && skillSrc != nil && memorySrc != nil && kbSrc != nil && teamSrc != nil && quotaSrc != nil && queryLogFn != nil {
 			break
@@ -663,9 +693,14 @@ func (ania *AniaBot) startAdminPanel() {
 		Teams:               teamSrc,
 		Quota:               quotaSrc,
 		ChatConsole:         chatConsoleSrc,
+		Contexts:            contextSrc,
 		QueryLogs:           queryLogFn,
 		QueryLogsStats:      queryLogStatsFn,
 		QueryLogsClear:      queryLogClearFn,
+		AgentTasks:          agentTasksFn,
+		AgentTasksExport:    agentTasksExportFn,
+		AgentTasksClear:     agentTasksClearFn,
+		AgentGoals:          agentGoalsFn,
 		ConsoleLogs:         consollog.Page,
 		QRLogins:            qrLogins,
 		Marketplace:         marketplace.New(ania.configStore, Logger().WithGroup("Marketplace"), marketplace.WithUnloader(ania)),
@@ -677,6 +712,13 @@ func (ania *AniaBot) startAdminPanel() {
 // GoroutineNum 返回当前由框架追踪的 goroutine 数目。
 func (ania *AniaBot) GoroutineNum() int32 {
 	return ania.goroutineNum.Load()
+}
+
+// TrackWork 登记一个进行中的后台工作单元（bot.Bot 接口实现，供插件异步任务用）。
+// 优雅重启会先等待登记的工作完成再替换进程；返回的结束函数必须调用（幂等）。
+// 只用于一次性后台任务，常驻循环不要登记（否则重启要等到超时）。
+func (ania *AniaBot) TrackWork(label string) func() {
+	return workstate.Begin(workstate.KindPlugin, label)
 }
 
 // StartTime 返回 Bot 启动时间。
@@ -758,6 +800,10 @@ func (ania *AniaBot) onGroupEvent(e *adapterEntry, msg message.Message) {
 	}
 
 	cmd := utils.ParseCommand(msg)
+	// 登记为进行中的工作：重启（面板 / /reboot / 自动更新 / 插件市场）时会等待
+	// 消息在插件链中的处理完成，避免回复发到一半进程被替换。
+	endWork := workstate.Begin(workstate.KindMessage, "群消息 "+string(msg.GroupId))
+	defer endWork()
 
 	for _, p := range ania.plugins {
 		if !ania.supportsPlatform(p, e.def.Platform) {
@@ -795,6 +841,9 @@ func (ania *AniaBot) onFriendEvent(e *adapterEntry, msg message.Message) {
 	}
 
 	cmd := utils.ParseCommand(msg)
+	// 登记为进行中的工作，重启时等待插件链处理完成（见 onGroupEvent）。
+	endWork := workstate.Begin(workstate.KindMessage, "私聊 "+string(msg.Sender.UserId))
+	defer endWork()
 
 	for _, p := range ania.plugins {
 		if !ania.supportsPlatform(p, e.def.Platform) {

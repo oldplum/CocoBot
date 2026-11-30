@@ -23,6 +23,7 @@ import (
 	"github.com/jeanhua/AniaBot/common/msgchain"
 	"github.com/jeanhua/AniaBot/common/plugininfo"
 	"github.com/jeanhua/AniaBot/common/storage"
+	"github.com/jeanhua/AniaBot/common/workstate"
 	"github.com/robfig/cron/v3"
 )
 
@@ -643,6 +644,9 @@ func (m *clockManager) runTask(task *ClockTask) {
 	}
 	m.bot.Go("clock:"+task.ID, func() {
 		defer m.finishTask(task.ID)
+		// 登记为进行中的 AI 请求：重启前等待本次定时任务执行完成
+		endWork := workstate.Begin(workstate.KindClock, "定时任务「"+task.Title+"」")
+		defer endWork()
 		start := time.Now()
 		// 任务目标会话（与对话 sessionKey 一致，配额按此归集）
 		isGroup := task.TargetType == clockTargetGroup
@@ -685,7 +689,15 @@ func (m *clockManager) runTask(task *ClockTask) {
 			// 为负 duration（context 立即过期，任务每次触发即超时），见 clockMaxTimeoutSec
 			timeout = time.Duration(min(task.TimeoutSec, clockMaxTimeoutSec)) * time.Second
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		// timeout=0 表示不限制（default_timeout_sec=0 或调用方显式关闭）：
+		// 只派生可取消 context，避免定时任务被固定时长截断
+		var ctx context.Context
+		var cancel context.CancelFunc
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(context.Background(), timeout)
+		} else {
+			ctx, cancel = context.WithCancel(context.Background())
+		}
 		defer cancel()
 
 		// 每日配额检查：任务所属会话超限时跳过执行并告知用户
@@ -764,9 +776,11 @@ func (m *clockManager) executeTask(ctx context.Context, task *ClockTask, rec *ta
 	isGroup := task.TargetType == clockTargetGroup
 	targetQID := parseQID(task.TargetID)
 	// 注入对话场景（群聊/私聊），触发时 AI 同样清楚自己面对的场景；经
-	// WithScenePrompt 注入并排在 available_skills 之后，保住跨执行共享的前缀
+	// WithScenePrompt 注入并排在 available_skills 之后，保住跨执行共享的前缀。
+	// 固定指引（长期记忆/知识库/消息拆分/@ 指引）由定时任务会话按需注入：
+	// 没有编排/委派工具，不注入【任务编排与时间预算】。
 	prompt := p.getPromptForID(targetQID, isGroup)
-	scene := p.buildScenePrompt(m.bot, targetQID, isGroup)
+	scene := p.buildGuidePrompt(guideOptions{reply: true, at: isGroup}) + p.buildScenePrompt(m.bot, targetQID, isGroup)
 
 	// 每次触发独立的 SessionToolExecutor（动态 MCP 工具互不影响）；
 	// historyStore 传 nil → 全新一次性上下文，不持久化、执行后丢弃
@@ -800,7 +814,7 @@ func (m *clockManager) executeTask(ctx context.Context, task *ClockTask, rec *ta
 	chat, err := aichat.NewChatBot(
 		saBaseURL, saAPIKey, saModel,
 		prompt, p.cfg.MaxContextTokens, sessionExecutor, nil,
-		aichat.WithClientOptions(append(p.llmClientOptions(), aichat.WithAPIFormat(saFormat))...),
+		aichat.WithClientOptions(append(p.llmClientOptionsFor(sessionHeaderScope(targetQID, isGroup)), aichat.WithAPIFormat(saFormat))...),
 		aichat.WithScenePrompt(scene),
 	)
 	if err != nil {
@@ -821,7 +835,7 @@ func (m *clockManager) executeTask(ctx context.Context, task *ClockTask, rec *ta
 	}
 
 	cbs := m.makeClockCallback(ctx, task, extra.add)
-	chatOpts := p.buildChatOptions()
+	chatOpts := p.buildClockChatOptions()
 	chatOpts.PreToolGate = p.buildPreToolGate(sessionKey(targetQID, isGroup), agenthook.AgentKindClock, message.FromUint64(0),
 		func(text string) { m.sendText(task, text) },
 		p.buildAdminPromptSender(m.bot))
@@ -888,9 +902,9 @@ func (m *clockManager) makeClockCallback(ctx context.Context, task *ClockTask, u
 
 	qid := parseQID(targetIDStr)
 	cbs := llmtool.CallBackFuncs{
-		// SendText 供工具显式发消息：定时任务不自动回显——数字人要主动发消息
-		// 必须显式调用 send_message 工具；这里仅记录日志并丢弃文本，避免触发
-		// 对象收到非预期的多条消息。
+		// SendText 供工具显式发消息；定时任务不自动回显中间轮，工具显式发送
+		// 的文本也一律丢弃（只记日志），最终回复由编排层统一推送，避免目标
+		// 收到非预期的多条消息。
 		SendText: func(s string) (string, error) {
 			logger.Info("定时任务丢弃中间轮文本（未主动发送）", "task", task.ID, "text", s)
 			return "已记录，未发送", nil
@@ -937,6 +951,10 @@ func (m *clockManager) makeClockCallback(ctx context.Context, task *ClockTask, u
 
 	// 复用插件本地图片读取逻辑（主模型多模态或配置了备用识别模型时可用）
 	m.plugin.attachLocalImageCallback(&cbs, ctx, &loadedImages, usageSink)
+	// 工具结果长度治理：超长结果落盘到目标会话目录，由 read_tool_output 读回
+	if m.plugin != nil {
+		m.plugin.attachToolResultLimit(&cbs, sessionKey(qid, isGroup))
+	}
 	// 命令级人工审批（bash 三段式）：定时任务无人值守，requester=0 即仅管理员可批；
 	// 审批提示发到任务目标会话。仅在工具审批开关开启时注入：审批关闭时
 	// approvalManager 可能仅为配置修改工具构造，bash 未列名命令默认放行（只认黑名单）。
@@ -1076,12 +1094,12 @@ func (m *clockManager) sendTextRaw(task *ClockTask, text string) bool {
 		}
 		for i, seg := range segments {
 			builder := msgchain.Builder().Group()
+			var lead []message.QID
 			if i == 0 && task.CreatedBy != "" {
-				builder.Mention(task.CreatedBy)
-				builder.Text(" " + seg)
-			} else {
-				builder.Text(seg)
+				lead = []message.QID{task.CreatedBy}
 			}
+			// 文本里的 [at:id:…] 占位符解析为真实 @ 段
+			appendGroupReply(builder, seg, lead)
 			_, ok := m.bot.SendGroupMsg(targetQID, builder.Build())
 			if !ok {
 				return false
@@ -1090,8 +1108,13 @@ func (m *clockManager) sendTextRaw(task *ClockTask, text string) bool {
 		return true
 	}
 	for _, seg := range segments {
+		// 私聊没有真实 @ 段：占位符从文本里剥掉，避免把内部格式发出去
+		text := stripReplyAt(seg)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
 		builder := msgchain.Builder().Friend()
-		builder.Text(seg)
+		builder.Text(text)
 		_, ok := m.bot.SendFriendMsg(targetQID, builder.Build())
 		if !ok {
 			return false

@@ -46,6 +46,19 @@ func newAnthropicBackend(baseURL, apiKey, model string, cache PromptCacheConfig,
 	return &anthropicBackend{client: anthropic.NewClient(opts...), model: model, cache: cache}
 }
 
+// anthropicRequestHeaderOptions 把每次请求的动态头转为 anthropic SDK 的请求选项：
+// 作为本次调用的 option 下发，同名时覆盖客户端构造时的静态头。
+func anthropicRequestHeaderOptions(headers map[string]string) []option.RequestOption {
+	if len(headers) == 0 {
+		return nil
+	}
+	opts := make([]option.RequestOption, 0, len(headers))
+	for name, value := range headers {
+		opts = append(opts, option.WithHeader(name, value))
+	}
+	return opts
+}
+
 // thinkingBlock 持久化到 Message.ThinkingBlocks 的元素：
 // 记录 Anthropic 思考块回放所需的最小字段（thinking+signature 或 redacted data）。
 type thinkingBlock struct {
@@ -66,19 +79,26 @@ func (b *anthropicBackend) generate(ctx context.Context, messages []Message, opt
 	return resp, usage, err
 }
 
+// streamsInternally 标记本后端在非流式 generate 内部走流式通道聚合：LLMClient
+// 的 Generate 路径据此同样应用流空闲看门狗（见 llmguard.go internalStreamer）。
+func (b *anthropicBackend) streamsInternally() bool { return true }
+
 func (b *anthropicBackend) generateStream(ctx context.Context, messages []Message, opts ChatOptions) (GenerateResponse, TokenUsage, bool, error) {
 	params, err := b.buildParams(messages, opts)
 	if err != nil {
 		return GenerateResponse{}, TokenUsage{}, false, err
 	}
 
-	stream := b.client.Messages.NewStreaming(ctx, params)
+	stream := b.client.Messages.NewStreaming(ctx, params,
+		anthropicRequestHeaderOptions(opts.requestHeaders)...)
 	defer stream.Close()
 
 	acc := newAnthropicStreamAccumulator(opts.OnStreamDelta)
 	started := false
 	for stream.Next() {
 		event := stream.Current()
+		// 向流空闲看门狗报告一次活动（无看门狗时为空操作），见 llmguard.go
+		notifyStreamActivity(ctx)
 		acc.Add(event)
 		started = true // 任何流事件都算已开始输出
 	}

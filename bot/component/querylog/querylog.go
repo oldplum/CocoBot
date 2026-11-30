@@ -85,7 +85,7 @@ type Entry struct {
 	ChatType         string           `json:"chat_type"`      // group / friend / panel
 	TargetID         string           `json:"target_id"`      // 目标会话 ID / 用户 ID（试聊为绑定目标或其会话标题）
 	Senders          []string         `json:"senders,omitempty"`
-	Query            string           `json:"query"` // 合并后的用户输入（可能含排队消息）
+	Query            string           `json:"query"` // 合并后的用户输入（可能含排队消息与处理中插话）
 	Status           Status           `json:"status"`
 	DurationMs       int64            `json:"duration_ms"`
 	Iterations       int              `json:"iterations"` // LLM 调用轮数
@@ -98,6 +98,14 @@ type Entry struct {
 	Reply            string           `json:"reply,omitempty"`         // 最终回复
 	Note             string           `json:"note,omitempty"`          // 附加说明（如主动互动保持安静的原因）
 	Error            string           `json:"error,omitempty"`
+	// StopReason 停止原因，供面板/统计区分一次 Query 为何结束。约定取值：
+	// completed / aborted / max_tokens / error / watchdog / timeout / user_stop，
+	// 但按普通字符串存储（不强制枚举）；空表示未记录（历史记录或非普通对话）。
+	StopReason string `json:"stop_reason"`
+	// TaskID 本次 Query 关联的后台任务 ID（任务表 ania_agent_task 的 t-...）。
+	// 空表示没有关联任务：普通回合已不再登记为任务，主动互动与面板试聊同样留空；
+	// 仅升级前的历史记录可能带值（面板据此提供到「后台任务」页的跳转）。
+	TaskID string `json:"task_id"`
 }
 
 // KindValue 返回日志类型；空值归一为普通对话（兼容升级前的历史记录）。
@@ -176,7 +184,15 @@ func New(store storage.PersistentStorage, logger *slog.Logger) *Logger {
 	hasKind := ensureKindColumn(context.Background(), db, dialect, l.logger)
 	// Token 统计依赖冗余统计列，旧库同样按需补列并回填一次
 	hasStats, statsAdded := ensureStatsColumns(context.Background(), db, dialect, l.logger)
-	be := newSQLBackend(db, l.logger, hasKind, hasStats, dialect)
+	// stop_reason / task_id 冗余列：旧库按需幂等补列（payload 总是保留完整字段，
+	// 补列失败只是失去 SQL 冗余列，读写仍正常）
+	hasStopReason, hasTaskID := ensureExtraColumns(context.Background(), db, dialect, l.logger)
+	be := newSQLBackend(db, l.logger, sqlColumns{
+		kind:       hasKind,
+		stats:      hasStats,
+		stopReason: hasStopReason,
+		taskID:     hasTaskID,
+	}, dialect)
 	if statsAdded {
 		be.backfillStats()
 	}
@@ -271,6 +287,7 @@ type Filter struct {
 	Start    time.Time // 起始时间（含），零值不限
 	End      time.Time // 截止时间（含），零值不限
 	Keyword  string    // 用户输入内容包含的关键词（不区分大小写）
+	TaskID   string    // 关联的后台任务 ID（精确匹配，供面板从任务页跳转时定位）
 	Before   string    // 分页游标：仅返回比该日志 ID 更旧的记录（空为从最新开始）
 	Limit    int       // 返回条数上限，<=0 返回全部（导出用）
 }
@@ -299,6 +316,9 @@ func (f Filter) match(e Entry) bool {
 		return false
 	}
 	if f.Keyword != "" && !strings.Contains(strings.ToLower(e.Query), strings.ToLower(f.Keyword)) {
+		return false
+	}
+	if f.TaskID != "" && e.TaskID != f.TaskID {
 		return false
 	}
 	return true

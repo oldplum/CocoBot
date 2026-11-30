@@ -21,7 +21,11 @@ type ToolOrchestrator struct {
 	executor      ToolExecutor
 	msgBuilder    *MessageBuilder
 	maxIterations int
-	toolObserver  func(ToolCallInfo)
+	// maxContextTokens 单请求内上下文保护阈值（0=关闭）：工具循环内每次 LLM
+	// 返回后若 prompt 用量超过其 85%，裁剪较旧的大工具结果消息（见
+	// pruneContextMessages）。由 ChatBot 创建时用会话窗口配置注入。
+	maxContextTokens int
+	toolObserver     func(ToolCallInfo)
 	// hookRunner/hookBase 钩子执行器与会话身份（SessionKey/AgentKind），
 	// 由 ChatBot.SetHookRunner 注入；nil 时 PostToolUse 埋点跳过
 	hookRunner HookRunner
@@ -40,7 +44,7 @@ type ToolCallInfo struct {
 
 func NewToolOrchestrator(executor ToolExecutor, msgBuilder *MessageBuilder) *ToolOrchestrator {
 	// 默认上限仅作兜底：主对话/定时任务由插件配置 plugin.ai_chat_bot.max_iterations
-	// 在 ChatBot 创建后通过 SetMaxIterations 覆盖
+	// 在 ChatBot 创建后通过 SetMaxIterations 覆盖（配置为 0 表示不设上限）
 	return &ToolOrchestrator{
 		executor:      executor,
 		msgBuilder:    msgBuilder,
@@ -48,8 +52,17 @@ func NewToolOrchestrator(executor ToolExecutor, msgBuilder *MessageBuilder) *Too
 	}
 }
 
+// SetMaxIterations 设置工具调用循环的最大轮数。
+// max<=0 表示不设上限：循环只会因模型给出最终回复、无进展看门狗终止或上层
+// ctx 取消而结束，也不再执行「末轮强制无工具收尾」逻辑。
 func (o *ToolOrchestrator) SetMaxIterations(max int) {
 	o.maxIterations = max
+}
+
+// SetMaxContextTokens 设置单请求内上下文保护阈值（0=关闭）。
+// 见 pruneContextMessages：工具循环内 prompt 逼近窗口时裁剪旧的巨型工具结果。
+func (o *ToolOrchestrator) SetMaxContextTokens(max int) {
+	o.maxContextTokens = max
 }
 
 // SetToolObserver 设置工具调用观察者：每次工具执行完成后回调一次（传 nil 取消）。
@@ -107,6 +120,22 @@ func appendTruncationNote(content string) string {
 	return content + truncationNote
 }
 
+// collectSteerMessages 排空运行中追加输入，返回应追加到对话尾部的 user 消息。
+// 文本由调用方自行加前缀（子代理「[追加指令]」/ 主会话「【用户插话】」），这里
+// 只做去空白与去空项；Steer 为 nil 或未返回内容时返回 nil。
+func collectSteerMessages(opts ChatOptions) []Message {
+	if opts.Steer == nil {
+		return nil
+	}
+	var out []Message
+	for _, steer := range opts.Steer() {
+		if steer = strings.TrimSpace(steer); steer != "" {
+			out = append(out, TextMessage(RoleUser, steer))
+		}
+	}
+	return out
+}
+
 // appendAIMessage 把一次 LLM 响应作为 assistant 消息追加到消息数组，并回传
 // 应当采用的内容（content 由调用方算好：被截断时含截断说明，落盘/回放与
 // 真正展示给用户的那一份保持一致）。
@@ -154,7 +183,14 @@ func (o *ToolOrchestrator) ExecuteWithTools(
 		return content, messages, totalUsage, nil
 	}
 
-	for i := 0; i < o.maxIterations; i++ {
+	// 循环保护状态按次隔离；Watchdog 零值 = 全部关闭，行为与旧版一致。
+	watchdog := newWatchdogState(opts.Watchdog)
+	// maxIterations <= 0 表示不设上限：循环只能由模型给出最终回复、无进展
+	// 看门狗终止或上层 ctx 取消结束；有上限时才保留「末轮强制无工具收尾」。
+	for i := 0; ; i++ {
+		// 运行中追加输入（子代理 steering / 主会话插话）：在每次 LLM 请求前把
+		// 已到达的输入作为 user 消息追加到尾部，下一步立即生效，不打断当前工具批。
+		messages = append(messages, collectSteerMessages(opts)...)
 		tools := o.executor.Tools()
 
 		opts.Tools = tools
@@ -170,6 +206,11 @@ func (o *ToolOrchestrator) ExecuteWithTools(
 		totalUsage.LastPromptTokens = usage.PromptTokens
 		totalUsage.Iterations++
 
+		// 单请求内上下文保护：长工具循环里 prompt 逐步逼近窗口时，先把较旧的
+		// 大工具结果裁成头尾摘要（保持 tool_call 配对），避免下一轮请求直接
+		// 超窗口失败。窗口级压缩由 ChatBot 在回合开始时负责，这里是回合内兜底。
+		messages = o.pruneContextMessages(messages, usage.PromptTokens)
+
 		if len(resp.ToolCalls) == 0 {
 			content := resp.Content
 			if resp.Truncated {
@@ -177,6 +218,13 @@ func (o *ToolOrchestrator) ExecuteWithTools(
 			}
 			messages, content = appendAIMessage(messages, o.msgBuilder, resp, content)
 			return content, messages, totalUsage, nil
+		}
+
+		// 循环保护：相同工具+参数连续重复先按阈值提醒；达到 NoProgressLimit
+		// 时直接终止（在无意义的重复执行之前，避免再浪费一次工具执行与 token）。
+		watchdog.observeRound(resp.ToolCalls)
+		if watchdog.shouldAbort() {
+			return "", messages, totalUsage, watchdog.abortError(resp.ToolCalls)
 		}
 
 		// 工具边界：流式模式下通知调用方结束当前流式消息（下一轮首个增量创建新消息）
@@ -190,15 +238,15 @@ func (o *ToolOrchestrator) ExecuteWithTools(
 		// 清单、参数替换为合法空对象，截断调用以明确提示回填
 		var skipTruncated map[int]bool
 		if resp.Truncated {
-			for i, tc := range resp.ToolCalls {
+			for j, tc := range resp.ToolCalls {
 				if json.Valid([]byte(tc.Arguments)) {
 					continue
 				}
 				if skipTruncated == nil {
 					skipTruncated = make(map[int]bool, 1)
 				}
-				skipTruncated[i] = true
-				resp.ToolCalls[i].Arguments = "{}"
+				skipTruncated[j] = true
+				resp.ToolCalls[j].Arguments = "{}"
 			}
 		}
 
@@ -219,7 +267,29 @@ func (o *ToolOrchestrator) ExecuteWithTools(
 			}
 		}
 
-		if i == o.maxIterations-1 {
+		// —— 循环保护提醒（工具执行完成后、下一轮请求前注入）——
+		// 一律以 user 角色追加：随本轮返回值进入插件层持久化历史，后续回合
+		// 模型仍能看到「刚才被提醒过」——这是有意为之，避免换回合继续打转。
+		watchdog.toolRounds++
+		for _, reminder := range watchdog.repeatWarnings() {
+			messages = append(messages, TextMessage(RoleUser, reminder))
+		}
+		if wd := opts.Watchdog; wd.ProgressReminderAfter > 0 &&
+			watchdog.toolRounds >= wd.ProgressReminderAfter && !watchdog.progressReminded {
+			watchdog.progressReminded = true
+			messages = append(messages, TextMessage(RoleUser,
+				reminderText(wd.ProgressReminder, progressReminder)))
+		}
+		if !opts.Watchdog.SoftDeadline.IsZero() && !watchdog.softDeadlineReminded &&
+			time.Now().After(opts.Watchdog.SoftDeadline) {
+			watchdog.softDeadlineReminded = true
+			messages = append(messages, TextMessage(RoleUser,
+				reminderText(opts.Watchdog.SoftDeadlineReminder, softDeadlineReminder)))
+		}
+
+		// 有轮数上限的旧语义：最后一轮强制模型直接给出文本回答（仅在
+		// maxIterations>0 时保留；无限模式不做，否则等于变相设了硬上限）。
+		if o.maxIterations > 0 && i == o.maxIterations-1 {
 			messages = append(messages, o.msgBuilder.BuildToolLimitMessage())
 			// 最后一轮要求模型直接给出文本回答，故不再附带工具定义；
 			// 否则模型可能继续发起工具调用而被静默丢弃（仅取 Content），导致空响应
@@ -243,8 +313,6 @@ func (o *ToolOrchestrator) ExecuteWithTools(
 			return finalContent, messages, totalUsage, nil
 		}
 	}
-
-	return "", messages, totalUsage, fmt.Errorf("exceeded maximum iterations")
 }
 
 func (o *ToolOrchestrator) executeToolCalls(
@@ -309,14 +377,6 @@ func (o *ToolOrchestrator) executeToolCalls(
 
 			result, err := o.executor.Execute(ctx, call, lockedCbs)
 
-			o.observe(&obsMu, ToolCallInfo{
-				Name:       call.Name,
-				Arguments:  call.Arguments,
-				Result:     result,
-				DurationMs: time.Since(start).Milliseconds(),
-				Err:        err,
-			})
-
 			if err != nil {
 				if ctx.Err() != nil {
 					mu.Lock()
@@ -334,6 +394,21 @@ func (o *ToolOrchestrator) executeToolCalls(
 					result = result + "\nError executing tool: " + err.Error()
 				}
 			}
+			// 统一长度治理：成功结果超长时由宿主落盘并回填"预览 + handle"，
+			// 完整内容供 AI 用 read_tool_output 按需读取；错误文本只做头尾截断。
+			// 必须在 observe/PostToolUse 之前执行：Query 日志与钩子载荷拿到的是
+			// 治理后的文本，避免把数 MB 的工具结果再写一份进日志。
+			if lockedCbs.LimitToolResult != nil {
+				result = lockedCbs.LimitToolResult(call.Name, result, err != nil)
+			}
+
+			o.observe(&obsMu, ToolCallInfo{
+				Name:       call.Name,
+				Arguments:  call.Arguments,
+				Result:     result,
+				DurationMs: time.Since(start).Milliseconds(),
+				Err:        err,
+			})
 			// PostToolUse 钩子：结果文本截断后随载荷上报；Context 非空时作为附加
 			// 反馈拼到工具结果后回填给模型（可做「编辑后自动 lint/编译、告警喂回
 			// 模型自动修复」的闭环）；Block 被忽略（工具已执行，无法撤回）。
@@ -387,6 +462,10 @@ func (o *ToolOrchestrator) lockedCallbacks(callbacks llmtool.CallBackFuncs) llmt
 		// 进互斥锁会卡死同轮并行工具的 SendText 等回调；并发安全由实现方
 		// （approvalManager 的会话级锁）负责。
 		RequestApproval: callbacks.RequestApproval,
+		// 结果落盘/读回也刻意不加锁：落盘与读文件自带文件级并发安全，且
+		// read_tool_output 需要与同轮其他工具并行执行，串行化只会拖慢整轮。
+		LimitToolResult: callbacks.LimitToolResult,
+		ReadToolOutput:  callbacks.ReadToolOutput,
 	}
 }
 

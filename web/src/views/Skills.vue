@@ -40,32 +40,45 @@
         <li v-else-if="skills.length === 0" class="py-12 text-sm text-slate-400 text-center list-none">
           暂无已加载的 skill，点击右上角上传 zip 压缩包（需包含 SKILL.md）
         </li>
-        <li v-for="s in skills" :key="s.name" class="px-5 py-4 flex items-start gap-4 transition-opacity" :class="s.disabled ? 'opacity-60' : ''">
-          <div class="w-9 h-9 rounded-lg bg-zinc-100 flex items-center justify-center shrink-0 text-zinc-500">
-            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke-width="1.6" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"/></svg>
-          </div>
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="text-sm font-semibold text-slate-800">{{ s.name }}</span>
-              <Tooltip v-if="s.builtin" title="内置技能：不可删除、不可禁用" placement="bottom">
-                <Tag variant="solid" size="small" color="app-blue">内置</Tag>
-              </Tooltip>
-              <Tooltip v-else-if="s.disabled" title="已禁用：描述不进入上下文" placement="bottom">
-                <Tag variant="solid" size="small">已禁用</Tag>
-              </Tooltip>
-              <span class="text-[11px] font-mono text-slate-400">{{ s.location }}</span>
+        <li v-for="s in skills" :key="s.name" class="px-5 py-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:gap-4 transition-opacity" :class="s.disabled ? 'opacity-60' : ''">
+          <div class="flex items-start gap-3 min-w-0 flex-1">
+            <div class="w-9 h-9 rounded-lg bg-zinc-100 flex items-center justify-center shrink-0 text-zinc-500">
+              <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke-width="1.6" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"/></svg>
             </div>
-            <p v-if="s.description" class="text-xs text-slate-500 mt-0.5 leading-relaxed">{{ s.description }}</p>
-            <div v-if="(s.refs?.length || s.extras?.length)" class="flex items-center gap-1.5 mt-2 flex-wrap">
-              <Tag v-for="f in s.refs" :key="'r' + f" variant="soft" size="small" class="font-mono">{{ f }}</Tag>
-              <Tag v-for="f in s.extras" :key="'e' + f" variant="outlined" size="small" class="font-mono">{{ f }}</Tag>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-sm font-semibold text-slate-800">{{ s.name }}</span>
+                <Tooltip v-if="s.builtin" title="内置技能：不可删除、不可禁用" placement="bottom">
+                  <Tag variant="solid" size="small" color="app-blue">内置</Tag>
+                </Tooltip>
+                <Tooltip v-else-if="s.disabled" title="已禁用：描述不进入上下文" placement="bottom">
+                  <Tag variant="solid" size="small">已禁用</Tag>
+                </Tooltip>
+                <span class="text-[11px] font-mono text-slate-400 break-all">{{ s.location }}</span>
+              </div>
+              <p v-if="s.description" class="text-xs text-slate-500 mt-0.5 leading-relaxed break-words">{{ s.description }}</p>
+              <div v-if="(s.refs?.length || s.extras?.length)" class="flex items-center gap-1.5 mt-2 flex-wrap">
+                <Tag v-for="f in s.refs" :key="'r' + f" variant="soft" size="small" class="font-mono">{{ f }}</Tag>
+                <Tag v-for="f in s.extras" :key="'e' + f" variant="outlined" size="small" class="font-mono">{{ f }}</Tag>
+              </div>
             </div>
           </div>
-          <div class="flex items-center gap-1 shrink-0">
+          <!-- 手机端操作落到描述下方独立一行；桌面端仍在右侧，避免描述被按钮挤成很窄的一列 -->
+          <div class="flex items-center gap-2 shrink-0 justify-end sm:justify-start">
+            <Tooltip
+              v-if="!s.builtin"
+              :title="s.disabled ? '已禁用：描述不进入上下文，点击启用' : '已启用：描述进入上下文，点击禁用'"
+              placement="bottom"
+            >
+              <Switch
+                :model-value="!s.disabled"
+                :loading="toggling.has(s.name)"
+                :aria-label="`${s.name} 技能开关`"
+                size="small"
+                @update:model-value="onSetEnabled(s, $event)"
+              />
+            </Tooltip>
             <Button type="text" size="small" @click="onDetail(s)">详情</Button>
-            <Button v-if="!s.builtin" type="text" size="small" @click="onToggle(s)">
-              {{ s.disabled ? '启用' : '禁用' }}
-            </Button>
             <Button v-if="!s.builtin" type="text" size="small" danger @click="onDelete(s)">删除</Button>
           </div>
         </li>
@@ -153,7 +166,7 @@ import { confirmAction } from '../ui/confirm'
 import { computed, onMounted, ref } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
-import { Button, Card, Modal, Tag, Tooltip } from 'animal-island-vue'
+import { Button, Card, Modal, Switch, Tag, Tooltip } from 'animal-island-vue'
 import { api } from '../api.js'
 import LoadingState from '../components/LoadingState.vue'
 
@@ -164,6 +177,8 @@ const whitelist = ref([])
 const loading = ref(true)
 const fileInput = ref(null)
 const uploading = ref(false)
+// 正在切换启停的 skill 名称：切换期间开关显示加载态，避免重复提交
+const toggling = ref(new Set())
 const msg = ref('')
 const msgOk = ref(false)
 const detail = ref(null)
@@ -247,17 +262,25 @@ async function onUpload(e) {
   }
 }
 
-async function onToggle(s) {
-  const enabled = !!s.disabled
+// 启用/禁用外置 skill：先本地更新开关，避免整表刷新造成闪烁；失败时按服务端实际状态回读
+// （后端可能已生效但写配置失败，回滚本地状态会与真实状态不一致）
+async function onSetEnabled(s, enabled) {
+  if (s.builtin || toggling.value.has(s.name)) return
+  toggling.value = new Set(toggling.value).add(s.name)
+  s.disabled = !enabled
   msg.value = ''
   try {
     await api.setSkillEnabled(s.name, enabled)
     msgOk.value = true
     msg.value = `「${s.name}」已${enabled ? '启用' : '禁用'}`
-    await load()
   } catch (e) {
     msgOk.value = false
     msg.value = e.message
+    await load()
+  } finally {
+    const next = new Set(toggling.value)
+    next.delete(s.name)
+    toggling.value = next
   }
 }
 
@@ -319,7 +342,7 @@ onMounted(load)
 .markdown-body {
   font-size: 13px;
   line-height: 1.75;
-  color: #334155;
+  color: var(--ink-body);
   word-break: break-word;
 }
 .markdown-body > :first-child {
@@ -333,7 +356,7 @@ onMounted(load)
 .markdown-body h3,
 .markdown-body h4 {
   font-weight: 600;
-  color: #1e293b;
+  color: var(--ink);
   line-height: 1.4;
   margin: 1.25em 0 0.5em;
 }
@@ -355,22 +378,22 @@ onMounted(load)
   margin: 0.25em 0;
 }
 .markdown-body a {
-  color: #2563eb;
+  color: var(--accent-strong);
   text-decoration: underline;
 }
 .markdown-body code {
   font-family: var(--font-mono);
   font-size: 0.85em;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
-  border-radius: 4px;
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
   padding: 0.1em 0.35em;
-  color: #be185d;
+  color: var(--accent-strong);
 }
 .markdown-body pre {
-  background: #0f172a;
-  color: #e2e8f0;
-  border-radius: 8px;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  border-radius: var(--r);
   padding: 12px;
   overflow-x: auto;
   margin: 0.75em 0;
@@ -383,9 +406,9 @@ onMounted(load)
   font-size: 12px;
 }
 .markdown-body blockquote {
-  border-left: 3px solid #cbd5e1;
+  border-left: 3px solid var(--line-strong);
   padding-left: 12px;
-  color: #64748b;
+  color: var(--ink-soft);
   margin: 0.75em 0;
 }
 .markdown-body table {
@@ -396,22 +419,22 @@ onMounted(load)
 }
 .markdown-body th,
 .markdown-body td {
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--line);
   padding: 6px 10px;
   text-align: left;
 }
 .markdown-body th {
-  background: #f8fafc;
+  background: var(--surface-3);
   font-weight: 600;
 }
 .markdown-body hr {
   border: 0;
-  border-top: 1px solid #e2e8f0;
+  border-top: 1px solid var(--line);
   margin: 1em 0;
 }
 .markdown-body img {
   max-width: 100%;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
 }
 .markdown-body strong {
   font-weight: 600;

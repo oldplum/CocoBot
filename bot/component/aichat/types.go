@@ -3,6 +3,7 @@ package aichat
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/jeanhua/AniaBot/bot/component/llmtool"
 )
@@ -69,6 +70,34 @@ func (t *ContentPartType) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// WatchdogOptions 工具循环保护配置（零值 = 全部关闭）。
+//
+// 由插件层（pluginaichat）按回合预算与配置填充后放进 ChatOptions.Watchdog；
+// 组件层只负责在工具循环里执行：提醒以 user 角色追加进消息（随本轮返回，
+// 插件层会持久化，故后续回合模型仍能看到），终止则返回 *WatchdogAbortError。
+type WatchdogOptions struct {
+	// SoftDeadline 软截止时刻：到达后向模型注入一次「收尾或转后台」提醒，
+	// 不中断本轮；零值表示不启用。
+	SoftDeadline time.Time
+	// SoftDeadlineReminder 软截止提醒的文本；空表示使用默认文案。默认文案会点名
+	// task_handoff，只有注册了该工具的会话适用；其余会话（定时任务 / 主动互动 /
+	// 面板试聊）由插件层传入不带工具名的通用文案，避免诱导模型调用不存在的工具。
+	SoftDeadlineReminder string
+	// ProgressReminderAfter 连续工具轮数达到该值后注入一次「考虑委派子代理」
+	// 提醒；0 表示关闭。
+	ProgressReminderAfter int
+	// ProgressReminder 工具轮数提醒的文本；空表示使用默认文案。默认文案会点名
+	// subagent_run，只有注册了该工具的会话适用；没有子代理工具的会话（子代理
+	// 自身 / 主动互动 / 面板试聊）由插件层传入通用文案。
+	ProgressReminder string
+	// RepeatWarnThresholds 相同工具+参数重复次数达到各阈值时各提醒一次，
+	// 如 [3,5,8]；空/nil 表示关闭。
+	RepeatWarnThresholds []int
+	// NoProgressLimit 相同工具+参数重复达到该次数时终止工具循环；0 表示
+	// 只提醒不终止。
+	NoProgressLimit int
+}
+
 // ChatOptions LLM 调用参数
 type ChatOptions struct {
 	MaxToken           *int
@@ -78,6 +107,17 @@ type ChatOptions struct {
 	TopK               *int // 非标准参数，部分兼容 API 使用
 	Tools              []llmtool.ToolDef
 	ReasoningEffort    *string // "low", "medium", "high"
+
+	// Watchdog 工具循环保护配置（零值 = 全部关闭），由插件层按回合预算填充。
+	// 仅 ToolOrchestrator 使用；同一 ChatBot 的 Chat 串行调用，状态按次隔离。
+	Watchdog WatchdogOptions
+
+	// Steer 运行中追加输入（可选）：工具循环每次发起 LLM 请求前调用，返回的
+	// 文本会原封不动地作为 user 消息追加到对话尾部、下一步立即生效（用于子代理
+	// steering 与主会话插话：运行期间补充指令/新消息，不打断当前工具批）。
+	// 文本需自带来源/角色说明前缀（如子代理的「[追加指令]」、主会话的
+	// 「【用户插话】」），编排层不再追加。并发安全由实现方保证；nil 表示不启用。
+	Steer func() []string
 
 	// OnStreamDelta 流式文本增量回调（nil = 一次性生成）。
 	// 注意：在流读取的同一 goroutine 串行调用，回调内勿做重 IO；
@@ -106,6 +146,11 @@ type ChatOptions struct {
 	// 已失效的记忆 ID 或过期资料）。非空时，Chat 内部 UserPromptSubmit 钩子
 	// 追加的上下文同样不写入历史（钩子每轮都会重新触发，同属当轮注入）。
 	PersistUserText string
+
+	// requestHeaders 本次请求的动态请求头（由 LLMClient 在发起请求前按
+	// WithHeaderProvider 填充，同名覆盖客户端构造时的静态自定义头）。
+	// 仅组件内部使用：调用方传入的 ChatOptions 无需设置该字段。
+	requestHeaders map[string]string
 }
 
 func TextPart(text string) ContentPart {

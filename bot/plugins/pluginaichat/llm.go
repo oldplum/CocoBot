@@ -125,10 +125,85 @@ func batchRequester(batch []message.Message) message.QID {
 	return message.FromUint64(0)
 }
 
+// 固定指引段：内容与具体会话无关、基本不变，统一排在每会话不同的【当前对话
+// 场景】之前。好处有两个：一是提示词组织上「稳定内容在前、易变内容在后」；
+// 二是场景段整体经 WithScenePrompt 注入在 available_skills 之后，固定指引排在
+// 场景之前后，同平台同类型会话的 system prompt 公共前缀更长，上游前缀缓存
+// 命中的部分更多。
+const (
+	memoryGuide = "\n\n【长期记忆】你拥有跨会话的长期记忆能力：对话中得知的用户称呼/偏好/重要信息、群里的约定或值得记住的事件，应主动调用 memory_save 保存；当对话涉及过去的事情或你不确定的背景时，先调用 memory_search 回忆；发现记忆有误、过时或与现有记忆重复时主动维护——用 memory_update 更正或合并（合并后删除多余条目），不必等用户开口，只有用户明确要求忘记时才整条删除。记忆仅在当前会话内可见。"
+
+	knowledgeGuide = "\n\n【知识库】你拥有知识库检索能力：遇到需要查资料、或用户询问知识库中应有文档的问题时，先调用 kb_search 检索；若用户明确提供了值得长期保存的完整资料/教程，可调用 kb_add 记入当前会话的知识库。知识库含当前会话库与全局库，回答引用知识库内容时可说明出处。"
+
+	// replySplitGuide 回复拆分指引：||| 在全部非流式发送路径上生效（主回复 /
+	// send_message / 定时任务 / 主动互动 / 合并转发 / 面板试聊都会按它拆条）。
+	replySplitGuide = "\n\n【消息拆分】需要把回复拆成多条消息时，用单独一行 ||| 作为分隔符（代码块内不生效）。一次建议不超过 3 条：拆出的每段应能独立表意，不要把一个句子拆到两条里；群聊超过 3 段会自动合并成一条合并转发，所以确实需要更多段时也可以一次写完。"
+
+	// atGuide @ 指引：群聊且发送端支持真实 @ 段时才注入（走流式时全程只更新
+	// 一条纯文本消息，没有 @ 段能力，注入反而让模型写出无法解析的占位符）。
+	atGuide = "\n\n【@ 指引】需要 @ 某位群成员时，直接写占位符 [at:id:用户ID]：用户 ID 取该成员消息开头的 [nickname:昵称 id:用户ID] 里的 id（如 [at:id:qq:123456]），发送时会解析为真实的 @。同一段里可以写多个，不要编造 ID，不要 @ 自己，代码块内不解析。只在确实需要提醒某人时才 @，普通称呼直接写昵称即可。"
+)
+
+// guideOptions 按会话类型裁剪固定指引段。
+type guideOptions struct {
+	// orchestration 注入【任务编排与时间预算】：仅主会话（有 subagent/goal/
+	// workflow/team/send_message 工具）。
+	orchestration bool
+	// reply 注入【消息拆分】：会真实发送回复的会话（主会话 / 定时任务 /
+	// 主动互动 / 面板试聊）；子代理不直接发消息，不注入。
+	reply bool
+	// at 注入【@ 指引】：群聊且发送端能把占位符解析成真实 @ 段。
+	at bool
+}
+
+// buildGuidePrompt 拼接固定指引段（长期记忆 / 知识库 / 任务编排 / 消息拆分 /
+// @ 指引），排在【当前对话场景】之前。长期记忆与知识库段由对应管理器是否启用
+// 决定（与会话实际注册的工具一致）；是否注入其余段落由会话类型决定。
+func (p *AIChatPlugin) buildGuidePrompt(o guideOptions) string {
+	var sb strings.Builder
+	if p.memoryManager != nil {
+		sb.WriteString(memoryGuide)
+	}
+	if p.knowledgeManager != nil {
+		sb.WriteString(knowledgeGuide)
+	}
+	if o.orchestration {
+		sb.WriteString(orchestrationGuide)
+	}
+	if o.reply {
+		sb.WriteString(replySplitGuide)
+	}
+	if o.at {
+		sb.WriteString(atGuide)
+	}
+	return sb.String()
+}
+
+// mainGuideOptions 主会话的固定指引组成：编排与拆分恒开；@ 指引只在群聊且
+// 平台发送端支持时注入。
+func (p *AIChatPlugin) mainGuideOptions(b bot.Bot, isGroup bool) guideOptions {
+	return guideOptions{
+		orchestration: true,
+		reply:         true,
+		at:            isGroup && !p.groupStreamEnabled(b),
+	}
+}
+
+// groupStreamEnabled 主会话群聊回复是否会走流式通道：流式全程只更新一条纯文本
+// 消息，无法携带 @ 段。与 newStreamReplyFor 的判定保持一致。
+func (p *AIChatPlugin) groupStreamEnabled(b bot.Bot) bool {
+	if !p.cfg.Stream.Enable || b == nil {
+		return false
+	}
+	_, ok := b.(bot.StreamSender)
+	return ok
+}
+
 // buildScenePrompt 生成当前对话场景描述，经 WithScenePrompt 注入 system prompt
-// 末尾（排在 available_skills 之后，保证 skills 参与跨会话共享的前缀缓存），
-// 让 AI 明确自己处于群聊还是私聊，以及消息 [nickname:昵称 id:用户ID] 前缀中
-// id 的含义（用于 @人、填写定时任务 created_by 等场景）。
+// 末尾（排在 available_skills 与固定指引之后，保证 skills 与固定指引参与跨会话
+// 共享的前缀缓存），让 AI 明确自己处于群聊还是私聊，以及消息
+// [nickname:昵称 id:用户ID] 前缀中 id 的含义（用于 @人、填写定时任务 created_by
+// 等场景）。这里只放每会话会变的内容，固定指引见 buildGuidePrompt。
 func (p *AIChatPlugin) buildScenePrompt(b bot.Bot, id message.QID, isGroup bool) string {
 	var sb strings.Builder
 	sb.WriteString("\n\n【当前对话场景】\n")
@@ -148,14 +223,25 @@ func (p *AIChatPlugin) buildScenePrompt(b bot.Bot, id message.QID, isGroup bool)
 		sb.WriteString("你正在与一位用户私聊，对方 ID：" + id.String())
 	}
 	sb.WriteString("\n用户消息以 [nickname:昵称 id:用户ID] 开头，id 即该发言者在当前平台的用户 ID。")
-	if p.memoryManager != nil {
-		sb.WriteString("\n\n【长期记忆】你拥有跨会话的长期记忆能力：对话中得知的用户称呼/偏好/重要信息、群里的约定或值得记住的事件，应主动调用 memory_save 保存；当对话涉及过去的事情或你不确定的背景时，先调用 memory_search 回忆；发现记忆有误、过时或与现有记忆重复时主动维护——用 memory_update 更正或合并（合并后删除多余条目），不必等用户开口，只有用户明确要求忘记时才整条删除。记忆仅在当前会话内可见。")
-	}
-	if p.knowledgeManager != nil {
-		sb.WriteString("\n\n【知识库】你拥有知识库检索能力：遇到需要查资料、或用户询问知识库中应有文档的问题时，先调用 kb_search 检索；若用户明确提供了值得长期保存的完整资料/教程，可调用 kb_add 记入当前会话的知识库。知识库含当前会话库与全局库，回答引用知识库内容时可说明出处。")
-	}
 	return sb.String()
 }
+
+// 会话场景段落 = 固定指引 + 场景描述，见 buildGuidePrompt / buildScenePrompt。
+
+// orchestrationGuide 主会话的委派/时间预算指引：固定指引之一，排在场景描述
+// 之前（子代理/定时任务的一次性会话不注入——它们没有 goal/task_handoff 工具，
+// 生命周期由各自超时管理）。
+const orchestrationGuide = `
+
+【任务编排与时间预算】
+1. 判断任务规模：预计需要 3 步以上工具调用、超过 1 分钟、或需要多轮搜索/调研/读写多文件时，不要在本轮逐个亲自做完——直接调用 subagent_run 委派给子代理后台执行；任务描述必须自包含（子代理看不到当前对话）。
+2. 委派后不要等待、不要轮询：继续处理用户的其他问题，或者结束本轮。子代理完成后结果会自动回到本会话并触发你继续处理。
+3. 多个互相独立的子任务，必须放在同一条回复里并行启动（一次调用多个 subagent_run），不要串行地一个一个等。
+4. 主对话负责：理解需求、澄清歧义、拆解任务、委派、汇总结果、对外汇报；执行细节（搜索、读文件、写代码、长命令）尽量交给子代理/后台任务。
+5. 时间预算：系统不会因为"跑得久"强行终止你；运行较久时会收到"收尾或转后台"的提醒。优先把剩余工作交给后台（调用 task_handoff 写明已完成、剩余工作与验收标准）并给出进度摘要，而不是草草结束。
+6. 用户随时可能插话：你在工具循环中时，用户的新消息会以「【用户插话】」注入下一步输入，务必当轮纳入考虑并直接回应；来不及注入的会作为下一轮处理。不要假设用户必须等你。长任务执行到一半、有了值得让用户先知道的进展时（排查结论、阶段结果、开始一段耗时操作），用 send_message 主动同步一条；只发有信息量的节点，不要每步都汇报，也不要拿中途消息代替最终回复——发送后继续执行，最终回复仍要正常给出。
+7. 跨多轮的长期目标（一轮做不完、但可分阶段自动推进）用 goal_create 建立目标，系统会在会话空闲时自动开启下一轮；每轮结束前判断目标是否真正达成——达成则 goal_update action=complete（附证据），未达成保持 active，无法继续则 action=blocked 说明原因。单轮可完成的任务不要建目标。
+8. 多个子代理之间有先后依赖、需要分批并行时，用 workflow_run 一次编排 DAG（步骤自动并行/串行、结果自动回灌），不要自己逐个轮询；需要多人分工协作的长清单用 team_task_create/list/claim/complete 维护持久任务板，把任务 ID 写进 team_run 的指令里。team_run 是异步的（会返回团队与成员 ID），完成后结果自动回到会话；子代理/团队成员完成后如需补充追问，优先用 subagent_followup 基于原任务与已有结果继续，不必重新完整委派。`
 
 // registerScopedTools 注册绑定当前会话的工具（定时任务 + 长期记忆）。
 // 主会话与子代理的一次性会话共用（子代理拥有与主 AI 一致的会话级能力），
@@ -221,16 +307,37 @@ func (p *AIChatPlugin) registerScopedTools(sessionExecutor *llmtool.SessionToolE
 	}
 }
 
+// mainMaxIterations 主对话（及子代理/定时任务/试聊室）的工具调用轮数上限：
+// 0 表示不限制（由 aichat 编排层的重复调用/无进展看门狗兜底）；负数归一为 0。
 func (p *AIChatPlugin) mainMaxIterations() int {
 	if p.cfg.MaxIterations <= 0 {
-		return 20
+		return 0
 	}
 	return p.cfg.MaxIterations
 }
 
-// llmClientOptions 从插件配置构造 LLM 客户端可选参数（应用层重试 + 备用模型 +
-// 自定义请求头）。供主对话 / 子代理 / 定时任务 / 压缩器 / OCR 的所有客户端统一使用。
+// llmClientOptions 与会话无关的全局请求（备用识图 / 向量化）客户端可选参数：
+// 自定义请求头中的会话占位符按 global 渲染。
 func (p *AIChatPlugin) llmClientOptions() []aichat.LLMClientOption {
+	return p.llmClientOptionsWith(headerVarsGlobal, nil)
+}
+
+// llmClientOptionsFor 会话级请求的客户端可选参数：自定义请求头中的会话占位符
+// 按该会话渲染，并附加动态请求头提供者——每次请求重新取值，新建会话后
+// （token 换新）自动生效，无需重建客户端。配置里没有会话占位符时直接按静态
+// 头下发，不生成会话 token。
+func (p *AIChatPlugin) llmClientOptionsFor(scope headerScope) []aichat.LLMClientOption {
+	if !headersNeedSession(p.customHeaders) {
+		return p.llmClientOptionsWith(headerVarsGlobal, nil)
+	}
+	return p.llmClientOptionsWith(p.headerVarsFor(scope), p.headerProviderFor(scope))
+}
+
+// llmClientOptionsWith 组装公共可选参数：重试、prompt 缓存、自定义请求头、
+// 备用模型。vars 为构造时的静态头取值；provider 非空时每次请求按它重新渲染
+// 自定义头（覆盖静态层）。供主对话 / 子代理 / 定时任务 / 压缩器 / OCR 的
+// 所有客户端统一使用。
+func (p *AIChatPlugin) llmClientOptionsWith(vars headerVars, provider func() map[string]string) []aichat.LLMClientOption {
 	var opts []aichat.LLMClientOption
 	if p.cfg.Retry.MaxAttempts > 1 {
 		baseDelay := time.Duration(p.cfg.Retry.BaseDelaySec) * time.Second
@@ -246,12 +353,24 @@ func (p *AIChatPlugin) llmClientOptions() []aichat.LLMClientOption {
 		TTL:    p.cfg.PromptCache.TTL,
 	}))
 	// 自定义请求头：主模型与备用模型的后端客户端都会附加（WithHeaders 在
-	// 备用客户端构造时透传），空配置不影响原有行为
+	// 备用客户端构造时透传），空配置不影响原有行为；会话级请求的占位符
+	// 每请求重新渲染（如 ${session} 在 #新对话 后换新）
 	if len(p.customHeaders) > 0 {
-		opts = append(opts, aichat.WithHeaders(p.customHeaders))
+		opts = append(opts, aichat.WithHeaders(renderHeaders(p.customHeaders, vars)))
+		if provider != nil {
+			opts = append(opts, aichat.WithHeaderProvider(provider))
+		}
 	}
 	if p.cfg.Fallback.Model != "" {
 		opts = append(opts, aichat.WithFallback(p.cfg.Fallback.BaseURL, p.cfg.Fallback.APIKey, p.cfg.Fallback.Model, p.cfg.Fallback.APIFormat))
+	}
+	// 单次 LLM 请求保护（替代原「回合 5 分钟硬超时」作为上游挂死的兜底）：
+	// 请求总超时 + 流式空闲超时；0 表示不限制。
+	if p.cfg.LLMGuard.RequestTimeoutSec > 0 {
+		opts = append(opts, aichat.WithRequestTimeout(secondsDuration(p.cfg.LLMGuard.RequestTimeoutSec)))
+	}
+	if p.cfg.LLMGuard.StreamIdleTimeoutSec > 0 {
+		opts = append(opts, aichat.WithStreamIdleTimeout(secondsDuration(p.cfg.LLMGuard.StreamIdleTimeoutSec)))
 	}
 	return opts
 }
@@ -281,13 +400,14 @@ func (p *AIChatPlugin) compressorLLMConfig() (baseURL, apiKey, model, format str
 
 // buildCompressorClient 构造上下文压缩专用 LLM 客户端；配置三字段全空时
 // 返回 nil（压缩复用主对话客户端）。构造失败仅记日志并返回 nil 降级。
-func (p *AIChatPlugin) buildCompressorClient() *aichat.LLMClient {
+// scope 用于渲染该会话的请求头占位符（与主客户端一致）。
+func (p *AIChatPlugin) buildCompressorClient(scope headerScope) *aichat.LLMClient {
 	if p.cfg.Compressor.BaseURL == "" && p.cfg.Compressor.APIKey == "" && p.cfg.Compressor.Model == "" {
 		return nil
 	}
 	baseURL, apiKey, model, format := p.compressorLLMConfig()
 	client, err := aichat.NewLLMClient(baseURL, apiKey, model,
-		append(p.llmClientOptions(), aichat.WithAPIFormat(format))...)
+		append(p.llmClientOptionsFor(scope), aichat.WithAPIFormat(format))...)
 	if err != nil {
 		p.Logger.Error("创建压缩器 LLM 客户端失败，压缩将复用主对话模型", "error", err.Error())
 		return nil
@@ -306,7 +426,7 @@ func (p *AIChatPlugin) getChat(b bot.Bot, id message.QID, isGroup bool, prompt s
 		if e.prompt != prompt {
 			e.prompt = prompt
 			e.chat.SetSystemPrompt(prompt)
-			e.chat.SetScenePrompt(p.buildScenePrompt(b, id, isGroup))
+			e.chat.SetScenePrompt(p.buildGuidePrompt(p.mainGuideOptions(b, isGroup)) + p.buildScenePrompt(b, id, isGroup))
 		}
 		return e.chat, nil
 	}
@@ -322,18 +442,47 @@ func (p *AIChatPlugin) getChat(b bot.Bot, id message.QID, isGroup bool, prompt s
 		if p.cfg.Todo.Enable && p.todoManager != nil {
 			sessionExecutor.RegisterSession(newTodoWriteTool(p.todoManager, key))
 		}
-		// 注册子代理委派工具（仅主会话；子代理的一次性会话不注册，防止递归委派）
-		for _, tool := range newSubagentTools(p, b, id, isGroup) {
-			sessionExecutor.RegisterSession(tool)
+		// 注册中途主动发消息工具（仅主会话）：回合执行到一半时把进度/中间结论
+		// 直接发给用户，发送后继续执行、回合结束时仍给最终回复
+		sessionExecutor.RegisterSession(newSendMessageTool())
+		// 注册子代理委派工具（仅主会话；子代理的一次性会话不注册，防止递归委派）。
+		// subagent.enable=false 时不注册，主 AI 也就无法委派。
+		if p.cfg.Subagent.Enable {
+			for _, tool := range newSubagentTools(p, b, id, isGroup) {
+				sessionExecutor.RegisterSession(tool)
+			}
+			// 交接工具：把剩余工作交后台（优雅收口的落点）
+			for _, tool := range newHandoffTools(p, b, id, isGroup) {
+				sessionExecutor.RegisterSession(tool)
+			}
 		}
 		// 注册 Agent 团队工具（仅主会话；团队成员的一次性会话经 registerScopedTools
 		// 不注册团队工具，防止递归组建团队）
 		for _, tool := range newTeamTools(p, b, id, isGroup) {
 			sessionExecutor.RegisterSession(tool)
 		}
-		// 场景描述（群聊/私聊、群信息、消息 id 前缀含义）经 WithScenePrompt 注入，
-		// 组装时排在 available_skills 之后，保住「覆盖词 + skills」的跨会话共享前缀
-		scene := p.buildScenePrompt(b, id, isGroup)
+		// 注册长任务目标工具（仅主会话；跨回合续跑由运行器驱动）
+		if p.goalStore != nil && p.cfg.Goal.Enable {
+			for _, tool := range newGoalTools(p, id, isGroup) {
+				sessionExecutor.RegisterSession(tool)
+			}
+		}
+		// 注册后台工作流工具（DAG 多子代理编排；执行同样走子代理引擎）
+		if p.cfg.Subagent.Enable {
+			for _, tool := range newWorkflowTools(p, b, id, isGroup) {
+				sessionExecutor.RegisterSession(tool)
+			}
+		}
+		// 注册团队任务板工具（持久化任务板，复用任务表；团队/子代理按任务协作）
+		if p.taskStore != nil {
+			for _, tool := range newTeamBoardTools(p, id, isGroup) {
+				sessionExecutor.RegisterSession(tool)
+			}
+		}
+		// 场景段（固定指引 + 场景描述）经 WithScenePrompt 注入，组装时排在
+		// available_skills 之后，保住「覆盖词 + skills + 固定指引」的跨会话共享
+		// 前缀；固定指引在前、每会话不同的场景描述在后（见 buildGuidePrompt）。
+		scene := p.buildGuidePrompt(p.mainGuideOptions(b, isGroup)) + p.buildScenePrompt(b, id, isGroup)
 		// 每个会话独立的历史持久化存储；g:/f: 前缀避免群聊与好友 id 相同导致历史串扰。
 		// 历史行级存储于 ania_chat_session/ania_chat_message（增量追加只插入新行）；
 		// historyDB 未就绪（探测/建表失败）时为 nil，历史仅在内存窗口内有效
@@ -341,6 +490,7 @@ func (p *AIChatPlugin) getChat(b bot.Bot, id message.QID, isGroup bool, prompt s
 		if p.historyDB != nil {
 			historyStore = newSQLHistoryStore(p.historyDB, key, p.Logger)
 		}
+		scope := sessionHeaderScope(id, isGroup)
 		c, err := aichat.NewChatBot(
 			p.cfg.BaseURL,
 			p.cfg.APIKey,
@@ -349,8 +499,8 @@ func (p *AIChatPlugin) getChat(b bot.Bot, id message.QID, isGroup bool, prompt s
 			p.cfg.MaxContextTokens,
 			sessionExecutor,
 			historyStore,
-			aichat.WithClientOptions(append(p.llmClientOptions(), aichat.WithAPIFormat(p.cfg.APIFormat))...),
-			aichat.WithCompressorClient(p.buildCompressorClient()),
+			aichat.WithClientOptions(append(p.llmClientOptionsFor(scope), aichat.WithAPIFormat(p.cfg.APIFormat))...),
+			aichat.WithCompressorClient(p.buildCompressorClient(scope)),
 			aichat.WithScenePrompt(scene),
 		)
 		if err != nil {

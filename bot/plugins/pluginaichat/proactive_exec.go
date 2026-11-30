@@ -229,7 +229,9 @@ func (m *proactiveManager) chat(ctx context.Context, it *ProactiveIntention, id 
 	p := m.plugin
 
 	prompt := p.getPromptForID(id, isGroup)
-	scene := p.buildScenePrompt(b, id, isGroup)
+	// 主动互动会真实发出回复（支持 ||| 拆分、群聊 @），但没有编排/委派工具，
+	// 不注入【任务编排与时间预算】。
+	scene := p.buildGuidePrompt(guideOptions{reply: true, at: isGroup}) + p.buildScenePrompt(b, id, isGroup)
 
 	// 每次执行独立的会话工具集（动态 MCP 工具互不影响）
 	sessionExecutor := p.toolExecutor.NewSessionExecutor()
@@ -272,7 +274,7 @@ func (m *proactiveManager) chat(ctx context.Context, it *ProactiveIntention, id 
 	chat, err := aichat.NewChatBot(
 		baseURL, apiKey, model,
 		prompt, p.cfg.MaxContextTokens, sessionExecutor, history,
-		aichat.WithClientOptions(append(p.llmClientOptions(), aichat.WithAPIFormat(format))...),
+		aichat.WithClientOptions(append(p.llmClientOptionsFor(sessionHeaderScope(id, isGroup)), aichat.WithAPIFormat(format))...),
 		aichat.WithScenePrompt(scene),
 	)
 	if err != nil {
@@ -299,7 +301,7 @@ func (m *proactiveManager) chat(ctx context.Context, it *ProactiveIntention, id 
 	if p.hookManager != nil {
 		chat.SetHookRunner(p.hookManager, sessionKey(id, isGroup), agenthook.AgentKindClock)
 	}
-	chatOpts := p.buildChatOptions()
+	chatOpts := p.buildBackgroundChatOptions()
 	chatOpts.PreToolGate = p.buildPreToolGate(sessionKey(id, isGroup), agenthook.AgentKindClock,
 		message.FromUint64(0),
 		func(text string) { p.sendPlainText(b, id, isGroup, text) },
@@ -522,6 +524,8 @@ func (m *proactiveManager) callbacks(ctx context.Context, b bot.Bot, id message.
 	// 本地图片（主模型多模态或配置了备用识别模型时可用），与定时任务同一套实现
 	if p != nil {
 		p.attachLocalImageCallback(&cbs, ctx, &loadedImages, extra.add)
+		// 工具结果长度治理：超长结果落盘到本会话目录，由 read_tool_output 读回
+		p.attachToolResultLimit(&cbs, sessionKey(id, isGroup))
 	}
 	// 命令级人工审批（bash 三段式）：主动互动无人值守，requester=0 即仅管理员可批，
 	// 提示发到本会话（与定时任务同口径）
@@ -546,6 +550,13 @@ func (m *proactiveManager) send(b bot.Bot, id message.QID, isGroup bool, text st
 		if seg == "" {
 			continue
 		}
+		if !isGroup {
+			// 私聊没有真实 @ 段：先剥掉占位符，剥完为空则整段跳过
+			seg = strings.TrimSpace(stripReplyAt(seg))
+			if seg == "" {
+				continue
+			}
+		}
 		if !m.sendText(b, id, isGroup, seg) {
 			return false, sentAny
 		}
@@ -554,14 +565,15 @@ func (m *proactiveManager) send(b bot.Bot, id message.QID, isGroup bool, text st
 	return true, sentAny
 }
 
-// sendText 发送一段纯文本，返回是否成功。
+// sendText 发送一段纯文本，返回是否成功。群聊文本里的 [at:id:…] 占位符解析为
+// 真实 @ 段（私聊调用方已剥掉占位符）。
 func (m *proactiveManager) sendText(b bot.Bot, id message.QID, isGroup bool, text string) bool {
 	if b == nil {
 		return false
 	}
 	if isGroup {
 		builder := msgchain.Builder().Group()
-		builder.Text(text)
+		appendGroupReply(builder, text, nil)
 		_, ok := b.SendGroupMsg(id, builder.Build())
 		return ok
 	}

@@ -195,14 +195,24 @@ export const api = {
       try {
         const groups = await api.getContacts(s.adapter, 'groups')
         for (const g of groups || []) {
-          if (g.group_name) map[`g:${g.group_id}`] = g.group_name
+          if (!g.group_name) continue
+          const key = String(g.group_id || '')
+          if (!key) continue
+          map[`g:${key}`] = g.group_name
+          // 未带平台前缀的裸数字（演示数据 / 老接口）同时登记 qq: 变体，
+          // 与会话键 g:qq:<id> 对齐
+          if (/^\d+$/.test(key)) map[`g:qq:${key}`] = g.group_name
         }
       } catch { /* 适配器未连接时忽略 */ }
       try {
         const friends = await api.getContacts(s.adapter, 'friends')
         for (const f of friends || []) {
           const name = f.remark || f.nickname
-          if (name) map[`f:${f.user_id}`] = name
+          if (!name) continue
+          const key = String(f.user_id || '')
+          if (!key) continue
+          map[`f:${key}`] = name
+          if (/^\d+$/.test(key)) map[`f:qq:${key}`] = name
         }
       } catch { /* 适配器未连接时忽略 */ }
     }
@@ -222,7 +232,7 @@ export const api = {
   exportTaskLogs: (params = {}) => download(`/api/tasklogs/export${qs(params)}`, 'tasklogs.json'),
   // 清除当前筛选条件下的执行日志（无筛选时清空全部），返回 { ok, removed }
   clearTaskLogs: (params = {}) => request(`/api/tasklogs${qs(params)}`, { method: 'DELETE' }),
-  // Query 日志分页查询：{ chat_type, target_id, sender, start, end, keyword, limit, before }（均可选）
+  // Query 日志分页查询：{ kind, chat_type, target_id, sender, keyword, task_id, start, end, limit, before }（均可选）
   getQueryLogs: (params = {}) => request(`/api/querylogs${qs(params)}`),
   // 按当前筛选条件导出 Query 日志（JSON 文件下载）
   exportQueryLogs: (params = {}) => download(`/api/querylogs/export${qs(params)}`, 'querylogs.json'),
@@ -233,6 +243,14 @@ export const api = {
   // 操作日志分页查询：{ category, start, end, keyword, limit, before }（均可选），返回 { items, has_more }
   getOpLogs: (params = {}) => request(`/api/oplogs${qs(params)}`),
   getClocks: () => request('/api/clocks'),
+  // 后台任务注册表（子代理 / 交接 / 工作流 / 团队运行等）：limit 为最近条数（默认 100，最大 500）
+  getAgentTasks: (limit = 100) => request(`/api/agent-tasks?limit=${limit}`),
+  // 按当前筛选条件导出后台任务日志（JSON 文件下载，含完整任务指令 / 结果 / 工具步骤）
+  exportAgentTasks: (params = {}) => download(`/api/agent-tasks/export${qs(params)}`, 'agent-tasks.json'),
+  // 清除当前筛选条件下**已结束**的后台任务日志（运行中/排队中的任务保留），返回 { ok, removed }
+  clearAgentTasks: (params = {}) => request(`/api/agent-tasks${qs(params)}`, { method: 'DELETE' }),
+  // 当前处于 active 阶段的长任务目标（跨回合自动续跑的会话目标）
+  getAgentGoals: () => request('/api/agent-goals'),
   // token 消耗监控指标：{ summary, today, daily[] }，含缓存命中率
   getTokenStats: () => request('/api/tokenstats'),
   // AI API 余额：{ enabled, value, error, updated_at, cached, ttl }；refresh=true 强制刷新服务端缓存
@@ -272,6 +290,20 @@ export const api = {
   stopChatConsole: (id) =>
     request(`/api/chatconsole/sessions/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
 
+  // 上下文管理：按会话查看 AI 实际持有的完整上下文（系统提示词 / 消息历史 / 工具定义），
+  // 支持清空（保留会话本身）、删除会话与导出（单个或多个）。
+  getContexts: () => request('/api/contexts'),
+  getContextDetail: (key) => request(`/api/contexts/detail${qs({ key })}`),
+  // 导出完整上下文：keys 为空表示导出全部会话（JSON 文件下载）
+  exportContexts: (keys = []) =>
+    download(`/api/contexts/export${keys.length ? qs({ keys: keys.join(',') }) : ''}`, 'aniabot-contexts.json'),
+  // 清空上下文：all=true 清空全部会话；terminate=true 先终止该会话正在执行的请求
+  clearContexts: (keys, all, terminate) =>
+    request('/api/contexts/clear', { method: 'POST', body: JSON.stringify({ keys, all, terminate }) }),
+  // 删除单个会话（上下文 + 会话级目标与运行态）；terminate 同上
+  deleteContext: (key, terminate = false) =>
+    request(`/api/contexts${qs({ key, terminate: terminate ? 1 : undefined })}`, { method: 'DELETE' }),
+
   getSkills: () => request('/api/skills'),
   getSkillDetail: (name) => request(`/api/skills/${encodeURIComponent(name)}`),
   // 上传 skill（zip 压缩包，multipart 表单，不走 JSON 请求封装）
@@ -310,6 +342,9 @@ export const api = {
     request('/api/memory', { method: 'PUT', body: JSON.stringify(entry) }),
   deleteMemory: (scope, id) =>
     request(`/api/memory?scope=${encodeURIComponent(scope)}&id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // 多选删除：一次删除同一 scope 下的多条记忆，返回实际删除条数
+  deleteMemories: (scope, ids) =>
+    request('/api/memory/batch-delete', { method: 'POST', body: JSON.stringify({ scope, ids }) }),
 
   getTeamScopes: () => request('/api/team/scopes'),
   getTeams: (scope) => request(`/api/team/list?scope=${encodeURIComponent(scope)}`),
@@ -329,10 +364,15 @@ export const api = {
     request('/api/knowledge', { method: 'PUT', body: JSON.stringify(entry) }),
   deleteKnowledge: (scope, id) =>
     request(`/api/knowledge?scope=${encodeURIComponent(scope)}&id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  importKnowledgeURL: (scope, url) =>
-    request('/api/knowledge/import-url', { method: 'POST', body: JSON.stringify({ scope, url }) }),
+  // 多选删除：一次删除同一 scope 下的多篇文档，返回实际删除条数
+  deleteKnowledgeDocs: (scope, ids) =>
+    request('/api/knowledge/batch-delete', { method: 'POST', body: JSON.stringify({ scope, ids }) }),
 
-  restart: () => request('/api/restart', { method: 'POST' }),
+  // 重启 Bot：force=false 时先等待进行中的消息 / AI 请求完成（超时自动强制重启），
+  // force=true 立即强制重启
+  restart: (force = false) => request('/api/restart', { method: 'POST', body: JSON.stringify({ force }) }),
+  // 重启等待状态 + 进行中任务快照（面板轮询；boot 变化说明进程已重启）
+  getRestartStatus: () => request('/api/restart/status'),
 
   // 插件市场
   getMarketplaceInfo: () => request('/api/marketplace/info'),

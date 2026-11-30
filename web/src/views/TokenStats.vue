@@ -1,5 +1,7 @@
 <template>
   <div class="space-y-6">
+    <PageTabs :tabs="USAGE_TABS" />
+
     <!-- ===== 总览（全量口径，不随筛选变化） ===== -->
     <div class="space-y-4">
       <div class="flex items-center justify-between">
@@ -279,7 +281,7 @@
               <span class="text-zinc-400">{{ index + 1 }}</span>
             </template>
             <template #cell-target_id="{ record }">
-              <span class="text-zinc-800 font-medium whitespace-nowrap block max-w-[42vw] truncate sm:max-w-none">
+              <span class="text-zinc-800 font-medium whitespace-nowrap block max-w-[42vw] lg:max-w-[24rem] truncate">
                 <Tag variant="outlined" size="small" class="mr-2">{{ chatTypeGlyph(record.chat_type) }}</Tag>
                 {{ record.target_id }}
               </span>
@@ -317,6 +319,8 @@ import TokenChart from '../ui/TokenChart.vue'
 import { fmtInt, fmtPct } from '../utils/format.js'
 import { api } from '../api.js'
 import LoadingState from '../components/LoadingState.vue'
+import PageTabs from '../components/PageTabs.vue'
+import { USAGE_TABS } from '../navTabs.js'
 
 // 时间维度筛选选项（与后端 resolveTokenRange 对应）
 const RANGE_OPTIONS = [
