@@ -13,8 +13,8 @@ import { reactive } from 'vue'
 const STORAGE_KEY = 'aniabot.appearance.v1'
 
 export const DEFAULT_APPEARANCE = Object.freeze({
-  accent: '#19c8b9',
-  background: 'cream',
+  accent: '#224294',
+  background: 'cocobot',
   pattern: 'dots',
   sidebar: 'light',
   radius: 'normal',
@@ -85,6 +85,7 @@ function normalizeAccent(value) {
 // ============ 主题色预设 ============
 
 export const ACCENT_PRESETS = [
+  { name: '深海蓝', value: '#224294' },
   { name: '薄荷青绿', value: '#19c8b9' },
   { name: '海盐蓝', value: '#3a8fd8' },
   { name: '雾霭紫', value: '#8b78e6' },
@@ -106,6 +107,41 @@ export const ACCENT_PRESETS = [
 // 标签等全部消费这些令牌，所以换方案时整块「纸张」都会跟着变，而不是只换强调色。
 
 const TONE_STYLES = {
+  cocobot: {
+    name: '冷灰白（默认）',
+    desc: 'CocoBot 默认冷调科技白',
+    page: '#f4f6fa',
+    halo1: 'rgb(34 66 148 / 0.08)',
+    halo2: 'rgb(46 82 175 / 0.06)',
+    dot: 'rgb(148 163 184 / 0.22)',
+    surface: '#ffffff',
+    surface2: '#f8fafc',
+    surface3: '#f1f5f9',
+    surface4: '#f1f5f9',
+    surface5: '#e2e8f0',
+    surface6: '#cbd5e1',
+    input: '#ffffff',
+    line: '#e2e8f0',
+    lineStrong: '#cbd5e1',
+    lineInput: '#cbd5e1',
+    lineControl: '#cbd5e1',
+    ink: '#0f172a',
+    inkBody: '#1e293b',
+    inkSoft: '#475569',
+    inkMuted: '#64748b',
+    inkDisabled: '#94a3b8',
+    inkOnDark: '#f1f5f9',
+    fillSubtle: 'rgb(15 23 42 / 0.03)',
+    fillHover: 'rgb(15 23 42 / 0.06)',
+    fillPress: 'rgb(15 23 42 / 0.08)',
+    overlay: 'rgb(15 23 42 / 0.42)',
+    codeBg: '#0f172a',
+    codeInk: '#e2e8f0',
+    shadow3d: '#cbd5e1',
+    chart2: '#60a5fa',
+    chart3: '#64748b',
+    sidebar: ['#ffffff', '#f8fafc', '#f1f5f9'],
+  },
   cream: {
     name: '奶油小岛',
     desc: '暖米白纸张',
@@ -327,7 +363,7 @@ export const BACKGROUND_OPTIONS = Object.entries(TONE_STYLES).map(([id, tone]) =
 }))
 
 export function getTone(id) {
-  return TONE_STYLES[id] || TONE_STYLES.cream
+  return TONE_STYLES[id] || TONE_STYLES.cocobot
 }
 
 // ============ 背景纹理 ============
@@ -488,6 +524,7 @@ export const MOTION_OPTIONS = [
 
 // 整套配色组合：主色 + 纸张方案 + 纹理 + 侧栏。圆角与动效不随预设变化。
 export const THEME_PRESETS = [
+  { id: 'cocobot', name: '深海冷灰（默认）', desc: '冷灰白 · 深海蓝', accent: '#224294', background: 'cocobot', pattern: 'dots', sidebar: 'light' },
   { id: 'island', name: '薄荷小岛', desc: '奶油纸 · 薄荷青绿', accent: '#19c8b9', background: 'cream', pattern: 'dots', sidebar: 'light' },
   { id: 'sakura', name: '樱花奶油', desc: '樱粉纸 · 玫瑰粉', accent: '#e86a93', background: 'sakura', pattern: 'dots', sidebar: 'light' },
   { id: 'ocean', name: '海盐月白', desc: '月白纸 · 海盐蓝', accent: '#3a8fd8', background: 'snow', pattern: 'grid', sidebar: 'accent' },
