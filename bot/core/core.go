@@ -525,6 +525,8 @@ func (ania *AniaBot) Run() {
 func (ania *AniaBot) startAdminPanel() {
 	// 查找提供定时任务执行日志的插件（如 AI 对话插件的 clock 功能）
 	var taskLogFn func(f tasklog.Filter) []tasklog.Entry
+	var taskLogSummariesFn func(f tasklog.Filter) []tasklog.Summary
+	var taskLogDetailFn func(id string) (tasklog.Entry, bool)
 	var taskLogStatsFn func(f tasklog.Filter) []tasklog.StatRow
 	var taskLogClearFn func(f tasklog.Filter) int
 	var clockSrc adminpanel.ClockTaskSource
@@ -544,11 +546,15 @@ func (ania *AniaBot) startAdminPanel() {
 	// （当前由 AI 对话插件提供，读取各会话的系统提示词 / 消息历史 / 工具定义）
 	var contextSrc adminpanel.ContextSource
 	var queryLogFn func(f querylog.Filter) []querylog.Entry
+	var queryLogSummariesFn func(f querylog.Filter) []querylog.Summary
+	var queryLogDetailFn func(id string) (querylog.Entry, bool)
 	var queryLogStatsFn func(f querylog.Filter) []querylog.StatRow
 	var queryLogClearFn func(f querylog.Filter) int
-	// 面板「后台任务」页数据源：插件实现 adminpanel.TaskSource / GoalSource 时收集
-	// （当前由 AI 对话插件提供，读取任务注册表与 active 会话目标）。
+	// 面板「后台任务」页数据源：插件实现 adminpanel.TaskSource / TaskDetailSource /
+	// GoalSource 时收集（当前由 AI 对话插件提供，读取任务注册表、单任务详情与
+	// active 会话目标）。
 	var agentTasksFn func(limit int) []adminpanel.AgentTaskView
+	var agentTaskDetailFn func(id string) (adminpanel.AgentTaskView, bool)
 	var agentTasksExportFn func(f plugininfo.AgentTaskFilter) []adminpanel.AgentTaskView
 	var agentTasksClearFn func(f plugininfo.AgentTaskFilter) int
 	var agentGoalsFn func() []adminpanel.AgentGoalView
@@ -557,6 +563,12 @@ func (ania *AniaBot) startAdminPanel() {
 			taskLogFn = src.TaskLogQuery
 			taskLogStatsFn = src.TaskLogStats
 			taskLogClearFn = src.TaskLogClear
+		}
+		if src, ok := p.(adminpanel.TaskLogSummarySource); ok {
+			taskLogSummariesFn = src.TaskLogSummaries
+		}
+		if src, ok := p.(adminpanel.TaskLogDetailSource); ok {
+			taskLogDetailFn = src.TaskLogDetail
 		}
 		if src, ok := p.(adminpanel.ClockTaskSource); ok {
 			clockSrc = src
@@ -603,8 +615,17 @@ func (ania *AniaBot) startAdminPanel() {
 			queryLogStatsFn = src.QueryLogStats
 			queryLogClearFn = src.QueryLogClear
 		}
+		if src, ok := p.(adminpanel.QueryLogSummarySource); ok {
+			queryLogSummariesFn = src.QueryLogSummaries
+		}
+		if src, ok := p.(adminpanel.QueryLogDetailSource); ok {
+			queryLogDetailFn = src.QueryLogDetail
+		}
 		if src, ok := p.(adminpanel.TaskSource); ok {
 			agentTasksFn = src.AgentTasks
+		}
+		if src, ok := p.(adminpanel.TaskDetailSource); ok {
+			agentTaskDetailFn = src.AgentTaskDetail
 		}
 		if src, ok := p.(adminpanel.TaskAdminSource); ok {
 			agentTasksExportFn = src.AgentTasksExport
@@ -678,6 +699,8 @@ func (ania *AniaBot) startAdminPanel() {
 		},
 		AdapterStatuses:     ania.AdapterStatuses,
 		TaskLogs:            taskLogFn,
+		TaskLogSummaries:    taskLogSummariesFn,
+		TaskLogDetail:       taskLogDetailFn,
 		TaskLogsStats:       taskLogStatsFn,
 		TaskLogsClear:       taskLogClearFn,
 		Clocks:              clockSrc,
@@ -695,9 +718,12 @@ func (ania *AniaBot) startAdminPanel() {
 		ChatConsole:         chatConsoleSrc,
 		Contexts:            contextSrc,
 		QueryLogs:           queryLogFn,
+		QueryLogSummaries:   queryLogSummariesFn,
+		QueryLogDetail:      queryLogDetailFn,
 		QueryLogsStats:      queryLogStatsFn,
 		QueryLogsClear:      queryLogClearFn,
 		AgentTasks:          agentTasksFn,
+		AgentTaskDetail:     agentTaskDetailFn,
 		AgentTasksExport:    agentTasksExportFn,
 		AgentTasksClear:     agentTasksClearFn,
 		AgentGoals:          agentGoalsFn,

@@ -86,6 +86,21 @@ type TaskLogSource interface {
 	TaskLogClear(f tasklog.Filter) int
 }
 
+// TaskLogSummarySource 可选接口：在 TaskLogSource 之外提供轻量列表投影。
+// 执行日志的触发内容 / 工具调用明细 / 最终回复可能很大，面板默认只拉取摘要，
+// 点击某一行时再通过 TaskLogDetailSource 按 ID 读取完整记录。
+type TaskLogSummarySource interface {
+	// TaskLogSummaries 返回满足条件的日志摘要（新在前，分页语义与 TaskLogQuery 一致）
+	TaskLogSummaries(f tasklog.Filter) []tasklog.Summary
+}
+
+// TaskLogDetailSource 可选接口：在 TaskLogSource 之外按日志 ID 返回完整记录，
+// 供面板点击列表行时按需加载详情。
+type TaskLogDetailSource interface {
+	// TaskLogDetail 返回指定日志的完整记录；不存在（含已被清除）时 ok=false
+	TaskLogDetail(id string) (tasklog.Entry, bool)
+}
+
 // ClockTaskSource 可选接口：插件实现后，面板可对其定时任务做增删改查与启停
 // （当前由 AI 对话插件的 clock 功能实现）。
 type ClockTaskSource interface {
@@ -224,6 +239,21 @@ type QueryLogSource interface {
 	QueryLogClear(f querylog.Filter) int
 }
 
+// QueryLogSummarySource 可选接口：在 QueryLogSource 之外提供轻量列表投影。
+// 工具调用结果与最终回复可能达数 MB，面板默认只拉取摘要，点击某一行时再通过
+// QueryLogDetailSource 按 ID 读取完整记录。
+type QueryLogSummarySource interface {
+	// QueryLogSummaries 返回满足条件的日志摘要（新在前，分页语义与 QueryLogRecent 一致）
+	QueryLogSummaries(f querylog.Filter) []querylog.Summary
+}
+
+// QueryLogDetailSource 可选接口：在 QueryLogSource 之外按日志 ID 返回完整记录，
+// 供面板点击列表行时按需加载详情。
+type QueryLogDetailSource interface {
+	// QueryLogDetail 返回指定日志的完整记录；不存在（含已被清除）时 ok=false
+	QueryLogDetail(id string) (querylog.Entry, bool)
+}
+
 // KnowledgeBaseSource 可选接口：插件实现后，面板「知识库」页可对其知识库文档
 // 做列表 / 新增 / 编辑 / 删除（当前由 AI 对话插件实现）。改动即时生效，无需重启。
 type KnowledgeBaseSource interface {
@@ -257,6 +287,8 @@ type Options struct {
 	AdapterDetail       func() string                                                            // 适配器状态详情（最近错误/重试次数，可为 nil）
 	AdapterStatuses     func() []AdapterStatus                                                   // 各平台适配器状态列表（可为 nil）
 	TaskLogs            func(f tasklog.Filter) []tasklog.Entry                                   // AI 定时任务执行日志（可为 nil）
+	TaskLogSummaries    func(f tasklog.Filter) []tasklog.Summary                                 // 定时任务日志的轻量列表投影（可为 nil）
+	TaskLogDetail       func(id string) (tasklog.Entry, bool)                                    // 单条定时任务日志的完整详情（可为 nil）
 	TaskLogsStats       func(f tasklog.Filter) []tasklog.StatRow                                 // 定时任务日志的轻量统计行（可为 nil）
 	TaskLogsClear       func(f tasklog.Filter) int                                               // 清除定时任务执行日志（可为 nil）
 	Clocks              ClockTaskSource                                                          // AI 定时任务列表与启停（可为 nil）
@@ -275,9 +307,12 @@ type Options struct {
 	Contexts            ContextSource                                                            // 会话上下文管理（查看/清空/删除/导出，可为 nil）
 	Marketplace         *marketplace.Service                                                     // 插件市场服务（可为 nil）
 	QueryLogs           func(f querylog.Filter) []querylog.Entry                                 // AI Query 日志（可为 nil）
+	QueryLogSummaries   func(f querylog.Filter) []querylog.Summary                               // Query 日志的轻量列表投影（可为 nil）
+	QueryLogDetail      func(id string) (querylog.Entry, bool)                                   // 单条 Query 日志的完整详情（可为 nil）
 	QueryLogsStats      func(f querylog.Filter) []querylog.StatRow                               // Query 日志的轻量统计行（可为 nil）
 	QueryLogsClear      func(f querylog.Filter) int                                              // 清除 AI Query 日志（可为 nil）
 	AgentTasks          func(limit int) []AgentTaskView                                          // AI 后台任务注册表（新在前，可为 nil）
+	AgentTaskDetail     func(id string) (AgentTaskView, bool)                                    // 单个后台任务完整详情（可为 nil）
 	AgentTasksExport    func(f plugininfo.AgentTaskFilter) []AgentTaskView                       // 后台任务日志导出（可为 nil）
 	AgentTasksClear     func(f plugininfo.AgentTaskFilter) int                                   // 清除已结束的后台任务日志（可为 nil）
 	AgentGoals          func() []AgentGoalView                                                   // 当前 active 的会话目标（可为 nil）
@@ -348,6 +383,8 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/contact/sources", s.requireAuth(http.HandlerFunc(s.handleContactSources)))
 	s.mux.Handle("GET /api/contacts", s.requireAuth(http.HandlerFunc(s.handleContacts)))
 	s.mux.Handle("GET /api/tasklogs", s.requireAuth(http.HandlerFunc(s.handleTaskLogs)))
+	// 单条执行日志完整详情（触发内容 / 工具调用 / 回复）：列表只返回摘要，点击行时再取
+	s.mux.Handle("GET /api/tasklogs/{id}", s.requireAuth(http.HandlerFunc(s.handleTaskLogDetail)))
 	s.mux.Handle("GET /api/tasklogs/export", s.requireAuth(http.HandlerFunc(s.handleTaskLogsExport)))
 	s.mux.Handle("DELETE /api/tasklogs", s.requireAuth(http.HandlerFunc(s.handleTaskLogsClear)))
 	s.mux.Handle("GET /api/msglogs", s.requireAuth(http.HandlerFunc(s.handleMsgLogs)))
@@ -356,6 +393,8 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/msglogs/media", s.requireAuth(http.HandlerFunc(s.handleMsgLogMedia)))
 	s.mux.Handle("GET /api/msglogs/media/link", s.requireAuth(http.HandlerFunc(s.handleMsgLogMediaLink)))
 	s.mux.Handle("GET /api/querylogs", s.requireAuth(http.HandlerFunc(s.handleQueryLogs)))
+	// 单条 Query 日志完整详情（工具调用结果 / 回复）：列表只返回摘要，点击行时再取
+	s.mux.Handle("GET /api/querylogs/{id}", s.requireAuth(http.HandlerFunc(s.handleQueryLogDetail)))
 	s.mux.Handle("GET /api/querylogs/export", s.requireAuth(http.HandlerFunc(s.handleQueryLogsExport)))
 	s.mux.Handle("DELETE /api/querylogs", s.requireAuth(http.HandlerFunc(s.handleQueryLogsClear)))
 	s.mux.Handle("GET /api/consolelogs", s.requireAuth(http.HandlerFunc(s.handleConsoleLogs)))
@@ -364,6 +403,8 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/balance", s.requireAuth(http.HandlerFunc(s.handleBalance)))
 	s.mux.Handle("GET /api/tokenstats/detail", s.requireAuth(http.HandlerFunc(s.handleTokenStatsDetail)))
 	s.mux.Handle("GET /api/agent-tasks", s.requireAuth(http.HandlerFunc(s.handleAgentTasks)))
+	// 单任务详情（任务指令 / 结果 / 错误 / Meta）：列表只返回轻量字段，点击行时再取
+	s.mux.Handle("GET /api/agent-tasks/{id}", s.requireAuth(http.HandlerFunc(s.handleAgentTaskDetail)))
 	s.mux.Handle("GET /api/agent-tasks/export", s.requireAuth(http.HandlerFunc(s.handleAgentTasksExport)))
 	s.mux.Handle("DELETE /api/agent-tasks", s.requireAuth(http.HandlerFunc(s.handleAgentTasksClear)))
 	s.mux.Handle("GET /api/agent-goals", s.requireAuth(http.HandlerFunc(s.handleAgentGoals)))
@@ -402,6 +443,7 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /api/qrlogin/{platform}/status", s.requireAuth(http.HandlerFunc(s.handleQRLoginStatus)))
 	s.mux.Handle("POST /api/qrlogin/{platform}/verify", s.requireAuth(http.HandlerFunc(s.handleQRLoginVerify)))
 	s.mux.Handle("POST /api/restart", s.requireAuth(http.HandlerFunc(s.handleRestart)))
+	s.mux.Handle("POST /api/restart/cancel", s.requireAuth(http.HandlerFunc(s.handleRestartCancel)))
 	s.mux.Handle("GET /api/restart/status", s.requireAuth(http.HandlerFunc(s.handleRestartStatus)))
 	s.registerChatConsoleRoutes()
 	s.registerContextRoutes()
@@ -919,8 +961,11 @@ func parseTaskLogFilter(r *http.Request) (tasklog.Filter, string) {
 // keyword（匹配任务标题）、limit（每页条数，默认 50，最大 200）、
 // before（分页游标：仅返回比该日志 ID 更旧的记录）。
 // 响应：{"items": [...], "has_more": bool}。
+//
+// 列表只返回轻量摘要（不含触发内容 / 工具调用明细 / 回复）；单条完整记录由
+// GET /api/tasklogs/{id} 在用户点击行时按需读取，避免拉取大文本拖慢页面。
 func (s *Server) handleTaskLogs(w http.ResponseWriter, r *http.Request) {
-	if s.opt.TaskLogs == nil {
+	if s.opt.TaskLogs == nil && s.opt.TaskLogSummaries == nil {
 		writePagedLogs(w, nil, false)
 		return
 	}
@@ -932,12 +977,42 @@ func (s *Server) handleTaskLogs(w http.ResponseWriter, r *http.Request) {
 	limit := parsePageLimit(r.URL.Query().Get("limit"))
 	// 多取一条判断是否还有下一页
 	f.Limit = limit + 1
+	if s.opt.TaskLogSummaries != nil {
+		items := s.opt.TaskLogSummaries(f)
+		hasMore := len(items) > limit
+		if hasMore {
+			items = items[:limit]
+		}
+		writePagedLogs(w, items, hasMore)
+		return
+	}
 	items := s.opt.TaskLogs(f)
 	hasMore := len(items) > limit
 	if hasMore {
 		items = items[:limit]
 	}
 	writePagedLogs(w, items, hasMore)
+}
+
+// handleTaskLogDetail 返回单条定时任务执行日志的完整记录（触发内容 / 工具调用
+// 明细 / 回复 / 跳过原因）。路径参数为日志 ID；未启用数据源或记录不存在
+// （含已被清除）时返回 404，面板据此提示。
+func (s *Server) handleTaskLogDetail(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "日志 ID 不能为空")
+		return
+	}
+	if s.opt.TaskLogDetail == nil {
+		writeError(w, http.StatusNotFound, "定时任务日志详情功能未启用")
+		return
+	}
+	item, ok := s.opt.TaskLogDetail(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "日志不存在或已被清除")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
 }
 
 // handleTaskLogsExport 按当前筛选条件导出全部定时任务执行日志（JSON 文件下载）。
@@ -1436,8 +1511,11 @@ func parseQueryLogFilter(r *http.Request) (querylog.Filter, string) {
 // limit（每页条数，默认 50，最大 200）、
 // before（分页游标：仅返回比该日志 ID 更旧的记录）。
 // 响应：{"items": [...], "has_more": bool}。
+//
+// 列表只返回轻量摘要（不含工具调用明细与最终回复）；单条完整记录由
+// GET /api/querylogs/{id} 在用户点击行时按需读取，避免每次轮询传输大文本。
 func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request) {
-	if s.opt.QueryLogs == nil {
+	if s.opt.QueryLogs == nil && s.opt.QueryLogSummaries == nil {
 		writePagedLogs(w, nil, false)
 		return
 	}
@@ -1448,12 +1526,42 @@ func (s *Server) handleQueryLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := parsePageLimit(r.URL.Query().Get("limit"))
 	f.Limit = limit + 1
+	if s.opt.QueryLogSummaries != nil {
+		items := s.opt.QueryLogSummaries(f)
+		hasMore := len(items) > limit
+		if hasMore {
+			items = items[:limit]
+		}
+		writePagedLogs(w, items, hasMore)
+		return
+	}
 	items := s.opt.QueryLogs(f)
 	hasMore := len(items) > limit
 	if hasMore {
 		items = items[:limit]
 	}
 	writePagedLogs(w, items, hasMore)
+}
+
+// handleQueryLogDetail 返回单条 Query 日志的完整记录（工具调用明细 / 最终回复 /
+// 错误与说明）。路径参数为日志 ID；未启用数据源或记录不存在（含已被清除）时
+// 返回 404，面板据此提示。
+func (s *Server) handleQueryLogDetail(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "日志 ID 不能为空")
+		return
+	}
+	if s.opt.QueryLogDetail == nil {
+		writeError(w, http.StatusNotFound, "Query 日志详情功能未启用")
+		return
+	}
+	item, ok := s.opt.QueryLogDetail(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "日志不存在或已被清除")
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
 }
 
 // handleQueryLogsExport 按当前筛选条件导出全部 Query 日志（JSON 文件下载）。
@@ -2272,6 +2380,15 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 	oplog.Record(oplog.CategorySystem, "restart",
 		fmt.Sprintf("面板请求重启 Bot（等待 %d 个进行中的任务完成），IP: %s", st.Busy, clientIP(r)))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": st.Pending, "busy": st.Busy, "status": st})
+}
+
+// handleRestartCancel 取消等待中的重启请求，进程继续运行。
+func (s *Server) handleRestartCancel(w http.ResponseWriter, r *http.Request) {
+	st, canceled := sysrestart.CancelRestart(s.opt.Logger)
+	if canceled {
+		oplog.Record(oplog.CategorySystem, "restart", "面板取消重启等待，IP: "+clientIP(r))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": canceled, "status": st})
 }
 
 // handleRestartStatus 返回重启等待状态与进行中任务快照（面板轮询）。

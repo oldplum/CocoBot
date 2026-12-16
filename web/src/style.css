@@ -7,8 +7,8 @@
 /* ============================================================================
    主题：animal-island（自然小岛风）
    设计令牌与组件规范取自 animal-island-vue（MIT，https://github.com/guokaigdg/animal-island-vue，
-   即 animal-island-ui 的 Vue 移植版）：奶油米白底 + 暖棕文字 + 薄荷青绿主色 +
-   圆润 pill 形态 + 像素级 3D 主按钮。
+   即 animal-island-ui 的 Vue 移植版）：默认「海盐月白」为月白纸底 + 冷灰蓝文字 + 海盐蓝主色 +
+   圆润 pill 形态 + 像素级 3D 主按钮；外观设置可整套切换。
    各页面模板仍然使用 Tailwind 工具类，这里通过「令牌 + 兼容层」统一改写，
    模板无需逐个改色（与旧版玻璃拟态兼容层同一套做法）。
    ========================================================================== */
@@ -106,7 +106,7 @@
 
   /* 导航选中项（跟随主题色；文字色按主色明暗自动取深色或白色） */
   --nav-active-bg: var(--accent);
-  --nav-active-ink: #ffffff;
+  --nav-active-ink: #3a2d1c;
   --nav-active-shadow: var(--accent-strong);
 
   /* 侧边栏（外观设置里可切换风格） */
@@ -139,10 +139,16 @@
   --shadow-3d: #cbd5e1;
 }
 
-/* 背景纹理：点阵（默认）/ 网格 / 纯色。
+/* 背景纹理：网格（默认）/ 点阵 / 纯色。
    必须留在 @layer 之外：上面那套 :root 令牌是「无层级」声明，而 CSS 级联里
    无层级样式优先于任何 @layer 的样式（与选择器权重无关），所以这组覆盖一旦
-   写进 @layer base 就会被 :root 里的点阵默认值压掉，切纹理看起来完全没反应。 */
+   写进 @layer base 就会被 :root 里的默认值压掉，切纹理看起来完全没反应。
+   默认是网格，因此点阵也必须写成显式的 [data-pattern="dots"] 规则。 */
+:root[data-pattern="dots"] {
+  --page-pattern-a: radial-gradient(circle, var(--page-dot) 1.1px, transparent 1.1px);
+  --page-pattern-b: none;
+  --page-pattern-size: 22px 22px;
+}
 :root[data-pattern="grid"] {
   --page-pattern-a: linear-gradient(90deg, var(--page-dot) 1px, transparent 1px);
   --page-pattern-b: linear-gradient(var(--page-dot) 1px, transparent 1px);
@@ -160,7 +166,7 @@
     text-rendering: optimizeLegibility;
   }
 
-  /* 页面底色：暖奶油底 + 极淡的青绿/鹅黄光晕 + 小岛式点阵墙纸
+  /* 页面底色：月白底 + 极淡的蓝/青晕 + 方格纸墙纸（默认主题「海盐月白」）
      三层颜色与壁纸图案都来自外观令牌，换底色 / 纹理时无需改这里 */
   body {
     font-family: var(--font-sans);
@@ -881,7 +887,9 @@
 :root .animal-switch--checked .animal-switch__handle {
   border-color: #6fba2c;
 }
-:root .animal-skeleton {
+/* 骨架屏：paragraph 变体的根节点是行容器（库内为 background:none），
+   这里不能给它铺底色，否则整组会变成一个实心色块（深色日志页尤其明显） */
+:root .animal-skeleton:not(.animal-skeleton--vt-paragraph) {
   background: var(--surface-4);
 }
 :root .animal-skeleton--line {

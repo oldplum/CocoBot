@@ -342,13 +342,16 @@ Rules that most often break plugins:
   plugin chains, notice broadcasts, platform events and interaction callbacks;
   `pluginaichat` registers AI turns, panel 试聊 requests, clock runs, proactive generations,
   async subagents, team runs and workflows. `sysrestart` (`RequestRestart` / `ForceRestart` /
-  `RestartState`) waits for the count to hit zero (600ms idle confirmation, capped by
-  `bot.restart_wait_timeout_sec`, default 300s, 0 = unlimited) before calling `Self`, and
-  exposes the wait state as `GET /api/restart/status` (boot id + busy count + item list). All
-  restart paths — panel button, `/reboot [force]`, auto-update finish, marketplace finish —
+  `CancelRestart` / `RestartState`) waits for the count to hit zero (600ms idle confirmation,
+  capped by `bot.restart_wait_timeout_sec`, default 300s, 0 = unlimited) before calling `Self`,
+  and exposes the wait state as `GET /api/restart/status` (boot id + busy count + item list).
+  All restart paths — panel button, `/reboot [force]`, auto-update finish, marketplace finish —
   go through `sysrestart.RequestRestart`; update/marketplace refuse to start while a restart
   is already pending. The panel polls the status endpoint: it shows a global 重启等待中 banner
-  with the item list and a force button, and reloads when the boot id changes. Plugins can
+  with the item list, a force button and a cancel button (`POST /api/restart/cancel` →
+  `sysrestart.CancelRestart`, which cancels the wait before the restart commits, invokes the
+  request's `OnFailed` callback and returns `canceled`), and reloads when the boot id changes.
+  Plugins can
   register one-shot background work through `b.TrackWork(label)` (`bot.Bot` method → core →
   `workstate.Begin(KindPlugin, …)`); events/notice/interaction handlers are tracked
   automatically, and long-lived service loops must not be registered. Work started with bare
@@ -390,9 +393,9 @@ Rules that most often break plugins:
   sources, and core also probes the `MsgLog*` extensions (`MsgLogSessionSource`,
   `MsgLogMediaSource`, `MsgLogDeleteSource`, `MsgLogSessionDeleteSource`) while collecting,
   turning them into plain function pointers on the panel options. Core also probes
-  `adminpanel.TaskSource` / `adminpanel.GoalSource` (implemented by `pluginaichat` via
-  `taskpanel.go`) into `AgentTasks` / `AgentGoals` panel options for the 后台任务 tab of the
-  AI 运行记录 page. The panel server itself then probes
+  `adminpanel.TaskSource` / `adminpanel.TaskDetailSource` / `adminpanel.GoalSource` (implemented
+  by `pluginaichat` via `taskpanel.go`) into `AgentTasks` / `AgentTaskDetail` / `AgentGoals` panel
+  options for the 后台任务 tab of the AI 运行记录 page. The panel server itself then probes
   `SkillToggleSource`/`SkillDetailSource` (on the skill provider) and
   `MemoryBatchDeleteSource`/`KnowledgeBatchDeleteSource` (on the memory/KB providers) for the
   multi-select and detail pages. Core also probes `adminpanel.ContextSource` (implemented by
@@ -429,12 +432,12 @@ registry and goal continuation, and owns all session-scoped tool registration.
 - Custom request headers (`plugin.ai_chat_bot.headers`) apply to every LLM request (main/sub/
   clock/compressor/OCR/fallback) and support session placeholders `${session}` (unique per
   conversation, renewed on new conversation), `${session_id}`, `${session_type}`.
-- Request-level guards (`llm.*`): every LLM HTTP request (streaming included) gets
-  `request_timeout_sec` (default 600, per attempt — retries/fallback get a fresh budget) and a
-  stream-idle watchdog `stream_idle_timeout_sec` (default 120, reset by any upstream chunk;
-  anthropic's internally-streamed generate path also applies it). Both surface as
+- Request-level guards (`llm.*` were removed from config and fixed in code): every LLM HTTP
+  request (streaming included) gets a 600s per-attempt timeout (retries/fallback get a fresh
+  budget) and a 120s stream-idle watchdog (reset by any upstream chunk; anthropic's internally-
+  streamed generate path also applies it). Both surface as
   `context.DeadlineExceeded`-wrapped errors and therefore go through the normal retry/fallback
-  path. They replace the old "5-minute turn hard kill" as the upstream-hang backstop; 0 disables.
+  path. They replace the old "5-minute turn hard kill" as the upstream-hang backstop.
 - Context window: `messageWindow` is token-budget based, not turn based — when the last prompt
   token count exceeds 80% of `max_context_tokens` it compresses earlier history via the
   compressor model. `ToolOrchestrator` runs LLM → tool → result loops with **no turn cap by
@@ -443,11 +446,10 @@ registry and goal continuation, and owns all session-scoped tool registration.
   also guards the window: when a step's prompt tokens exceed 85% of the window, older large
   tool results are trimmed to a head/tail summary (keeping tool_call pairing; most recent 6
   messages untouched) so a long tool loop cannot overflow mid-turn.
-- Tool-loop watchdog (`turn.*`, carried in `aichat.WatchdogOptions`, zero = all off): repeated
-  identical tool call (same name+args set) triggers reminders at `repeat_tool_warn` thresholds
-  (default `3,5,8`), aborts with `aichat.WatchdogAbortError` at `no_progress_limit` (default 12,
-  0 = remind only); `progress_reminder_after` (default 6) injects one delegation reminder;
-  `soft_timeout_sec` (default 600) injects one "wrap up / hand off" reminder without cancelling.
+- Tool-loop watchdog (fixed built-in values, carried in `aichat.WatchdogOptions`): repeated
+  identical tool call (same name+args set) triggers reminders at thresholds `3,5,8`, aborts
+  with `aichat.WatchdogAbortError` at 12, injects one delegation reminder after 6 tool rounds,
+  and injects one "wrap up / hand off" reminder after a 600s soft deadline without cancelling.
   The default texts name `subagent_run` / `task_handoff`; the plugin passes generic texts
   (`WatchdogOptions.ProgressReminder` / `SoftDeadlineReminder`) for sessions that don't register
   those tools (subagent, proactive, panel chat), so the model is never told to call a tool it
@@ -524,7 +526,10 @@ up in a snapshot. Tests: `contextpanel_test.go`, `adminpanel/contexts_test.go`.
   【当前对话场景】 (session ID, group name/member count, sender-prefix explanation) at the end.
   Block set is trimmed per session kind: orchestration is main-session only, sub-agents get
   memory/KB only, the panel chat room and group sessions that use stream replies do not get
-  【@ 指引】. The orchestration guide (8 numbered items) tells the main AI to delegate
+  【@ 指引】. OneBot v11 facades (`qqBot` / `lilBot`) deliberately do not implement
+  `bot.StreamSender`, even when their embedded `bot.Bot` wraps core, so enabling the stream
+  config keeps the @ guide and one-shot replies on QQ. The orchestration guide (8 numbered
+  items) tells the main AI to delegate
   multi-step work to `subagent_run`, launch independent subagents in the same reply, never
   wait/poll after delegating, keep the main dialogue for decompose/summarize/report, prefer
   `task_handoff` over ending early when a turn runs long, use `goal_create` for multi-turn
@@ -541,7 +546,9 @@ up in a snapshot. Tests: `contextpanel_test.go`, `adminpanel/contexts_test.go`.
   group send path — final reply segments, merged-forward nodes, `SendText`/`send_message`,
   clock pushes and proactive messages (`replyat.go`). The first reply segment still carries
   the batch's auto-@ mentions, followed by the parsed ones. Private chat, stream display and
-  the panel chat room strip the placeholder instead (they have no real at-segment).
+  the panel chat room strip the placeholder instead (they have no real at-segment); private
+  final-reply fragments that become blank are skipped. The parser rejects bare and
+  platform-prefixed `all` targets case-insensitively, so models cannot trigger @everyone.
 - `chatconsole.go` backs the panel 试聊室: same pipeline (prompt/memory/KB/tools) but replies
   only render in the panel, are written to the query log/token stats, and don't consume quota.
 - `promptmanager.go` applies per-group/friend prompt overrides (`files.prompt_json`), hot
@@ -592,9 +599,10 @@ up in a snapshot. Tests: `contextpanel_test.go`, `adminpanel/contexts_test.go`.
 - **Goal continuation** (`goaltool.go`, `goalstore.go`, `goal_test.go`): cross-turn long
   objectives. Tools `goal_create(objective, max_rounds?)` / `goal_update(action=
   complete|blocked|pause|resume|clear, reason?, evidence?)` / `goal_status`, registered on main
-  sessions only when a SQL backend is available and `goal.enable=true`. One goal per session in
+  sessions whenever a SQL backend is available (`goal.enable` was removed; goal continuation is
+  always enabled with SQL). One goal per session in
   `ania_agent_goal` (`session_key` PK, objective/phase/rounds_started/max_rounds/blocked_*);
-  `max_rounds` defaults to `goal.max_rounds` (64, hard cap 500). After every normally finished
+  `max_rounds` defaults to 64 (hard cap 500). After every normally finished
   turn the runner calls `maybeDriveGoal`: if the goal is `active` and armed in-process
   (`goalArmed`, set by `goal_create` or `/goal resume`), and the session has no queued messages
   and no running subagents, it increments `rounds_started` and enqueues a synthetic
@@ -629,31 +637,37 @@ up in a snapshot. Tests: `contextpanel_test.go`, `adminpanel/contexts_test.go`.
   its `blocked_by` tasks are `completed`; `team_task_complete` returns the dependents it just
   unblocked. Caps: 20 unfinished board tasks per session, list returns 50 rows. Plan mode blocks
   create/claim/complete but allows list.
-- **Panel task view** (`taskpanel.go`): implements `adminpanel.TaskSource` / `TaskAdminSource` /
-  `GoalSource` for the panel 后台任务 tab (AI 运行记录 page): `AgentTasks(limit)` reads the most recent
-  `ania_agent_task` rows (`GET /api/agent-tasks?limit=…`, default 100, 1–500) including
-  `parent_id` and `prompt`, so team runs / members and subagents can be inspected with their task
-  instructions, member summaries and tool-call steps; `AgentTasksExport`/`AgentTasksClear` back
+- **Panel task view** (`taskpanel.go`): implements `adminpanel.TaskSource` / `TaskDetailSource` /
+  `TaskAdminSource` / `GoalSource` for the panel 后台任务 tab (AI 运行记录 page). `AgentTasks(limit)`
+  reads the most recent `ania_agent_task` rows as **light rows** (`GET /api/agent-tasks?limit=…`,
+  default 100, 1–500): id/session/parent/kind/status/title/stop reason/tokens/timestamps plus a
+  `has_error` flag — never `prompt`, `result`, `error` or `meta`. `AgentTaskDetail(id)` returns the
+  full row on demand (`GET /api/agent-tasks/{id}`, 404 when missing/expired) when a row is clicked;
+  task instructions, results and `meta.tool_calls` steps can be multi-MB, so sending them for the
+  whole list made the endpoint huge. `AgentTasksExport`/`AgentTasksClear` back
   `GET /api/agent-tasks/export` and `DELETE /api/agent-tasks` (status/kind/keyword filters,
-  clear only deletes **finished** rows); `AgentGoals()` lists `active` rows from `ania_agent_goal`
+  clear only deletes **finished** rows). List/export/clear keywords are trimmed and matched
+  case-insensitively against title/ID/session key only, never hidden prompt content;
+  `AgentGoals()` lists `active` rows from `ania_agent_goal`
   (`GET /api/agent-goals`). Missing SQL backend or query failure returns an empty slice.
   `AgentTasks` excludes legacy `turn` rows (their canonical record is the Query log), so the page
   only lists real background work; clicking a row opens a detail modal (matching the Query-log
-  page), the detail resolves `parent_id` and child rows into a clickable follow-up/task chain, and
-  Query-log rows with `task_id` link back to `/#/agent-tasks?task=…`. Task `prompt`,
-  `result`, `error` and the `meta.tool_calls` steps are stored **untruncated** (same policy as the
-  Query log; the panel folds long text), and the page can export the full log as JSON or clear
-  finished rows. Subagent / team-member tool steps are also written **while running**:
-  `taskStore.UpdateProgress` (meta + `updated_at` only, `WHERE finished_at = 0` so a late progress
-  write can never overwrite a terminal state) is fed by `subagentTrace.flushProgress`, throttled by
-  `subagentProgressInterval` (3s; the first tool call flushes immediately), so the 10s panel poll
-  shows steps as they happen.
+  page) whose content is fetched per task, the detail resolves `parent_id` and child rows into a
+  clickable follow-up/task chain, and Query-log rows with `task_id` link back to
+  `/#/agent-tasks?task=…` (the deep link fetches the task by ID, so rows older than the recent 100
+  still open). Task `prompt`, `result`, `error` and the `meta.tool_calls` steps are stored
+  **untruncated** (same policy as the Query log; the panel folds long text), and the page can export
+  the full log as JSON or clear finished rows. Subagent / team-member tool steps are also written
+  **while running**: `taskStore.UpdateProgress` (meta + `updated_at` only, `WHERE finished_at = 0` so
+  a late progress write can never overwrite a terminal state) is fed by `subagentTrace.flushProgress`,
+  throttled by `subagentProgressInterval` (3s; the first tool call flushes immediately), so the 10s
+  panel poll shows steps as they happen (the open detail modal refetches until `finished_at` is set).
 - **Session runner & task registry** (`runner.go`, `taskstore.go`, `tasktrack.go`, `taskscmd.go`):
   `OnGroupMsg`/`OnFriendMsg` only gate/command/enqueue and return at once; `submitTurn` enqueues
   and starts a `b.Go` runner per session. The runner tries the session lock (one turn at a time
   per session; cross-session concurrency is bounded by `rate_limit`, default 4), creates the
   turn context with `context.WithoutCancel` + a lifecycle link to `p.runCtx` + an optional hard
-  deadline (`turn.hard_timeout_sec`, default 14400 = 4h; 0 = no limit), drains queued batches in a
+  deadline (fixed 14400 = 4h hard timeout), drains queued batches in a
   loop (messages arriving mid-batch are injected by the tool loop before each LLM request — see
   `interject.go` — and leftovers become the next batch) and, after a normally completed turn,
   triggers goal continuation (`maybeDriveGoal`). If the global rate-limit slots are full and the
@@ -671,7 +685,8 @@ up in a snapshot. Tests: `contextpanel_test.go`, `adminpanel/contexts_test.go`.
   marks leftovers `interrupted`; `/tasks` shows running subagents + the most recent persisted
   background rows + the last few turns from an in-process ring (`recentTurns`, lost on restart);
   `/resume <id>` re-queues an interrupted subagent/handoff task as a synthetic message (this
-  session only); a janitor deletes finished rows past `task.retention_days` (default 7, every 6h).
+  session only); task records are not auto-cleaned (`task.retention_days` was removed), finished rows
+  are cleared from the panel.
   The panel 后台任务 tab exports the full rows as JSON and clears finished rows (running/queued
   rows are never deleted); task `prompt`/`result`/`error` and `meta.tool_calls` are stored
   untruncated, the same policy as the Query log.
@@ -825,7 +840,8 @@ Registration hierarchy:
    sync milestones only, never replace the final reply — and it keeps working afterwards),
    `subagent_run/list/followup/send/cancel`, `task_handoff`, `team_run/create/list/delete` (the
    subagent tools and handoff only when `subagent.enable=true`; `team_run` is async and exposes
-   member IDs for steering/follow-up), `goal_create/update/status` (SQL + `goal.enable`),
+   member IDs for steering/follow-up), `goal_create/update/status` (when SQL storage is
+   available),
    `workflow_run` (`subagent.enable`), and `team_task_create/list/claim/complete` (task store
    available); clock sessions get `skip_output` plus their own async `subagent_*` set;
    chat-console sessions register only the shared scoped tools. Each session
@@ -888,7 +904,11 @@ when the turn finishes (normal completion, cancellation, hard deadline, watchdog
 rows always leave both empty. Both are redundant SQL columns added by an idempotent old-DB
 migration (SQLite `PRAGMA table_info` / MySQL `information_schema` probe, then `ALTER TABLE`);
 the panel Query-log list/detail and export show them, and `task_id` doubles as a filter
-(`GET /api/querylogs?task_id=…`) for the cross-page links.
+(`GET /api/querylogs?task_id=…`) for the cross-page links. The panel list endpoints for both
+`querylog` (`GET /api/querylogs`) and `tasklog` (`GET /api/tasklogs`) return **light summaries**
+only (no tool-call details, replies, trigger content or full error text); the full row is fetched
+on demand via `GET /api/querylogs/{id}` / `GET /api/tasklogs/{id}` when the user clicks a list
+entry (export endpoints still stream everything).
 `tasklog` records clock runs including `OutputSkipped`/`SkipReason`.
 
 ### Web admin panel, marketplace & auto-update

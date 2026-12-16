@@ -227,13 +227,19 @@ export const api = {
   // 删除整个会话的消息日志（面板右键会话「删除会话记录」），返回 { ok, session, removed }
   deleteMsgLogSession: (session) => request(`/api/msglogs${qs({ session })}`, { method: 'DELETE' }),
   // 定时任务执行日志分页查询：{ target_type, target_id, task_id, status, start, end, keyword, limit, before }（均可选）
+  // 列表只含轻量摘要（标题/状态/token/时间等），触发内容 / 工具调用 / 回复点击行时再取
   getTaskLogs: (params = {}) => request(`/api/tasklogs${qs(params)}`),
+  // 单条定时任务执行日志的完整详情（触发内容 / 工具调用 / 回复）：日志不存在时抛错
+  getTaskLogDetail: (id) => request(`/api/tasklogs/${encodeURIComponent(id)}`),
   // 按当前筛选条件导出定时任务执行日志（JSON 文件下载）
   exportTaskLogs: (params = {}) => download(`/api/tasklogs/export${qs(params)}`, 'tasklogs.json'),
   // 清除当前筛选条件下的执行日志（无筛选时清空全部），返回 { ok, removed }
   clearTaskLogs: (params = {}) => request(`/api/tasklogs${qs(params)}`, { method: 'DELETE' }),
   // Query 日志分页查询：{ kind, chat_type, target_id, sender, keyword, task_id, start, end, limit, before }（均可选）
+  // 列表只含轻量摘要（状态/耗时/token 等），工具调用明细与最终回复点击行时再取
   getQueryLogs: (params = {}) => request(`/api/querylogs${qs(params)}`),
+  // 单条 Query 日志的完整详情（工具调用明细 / 最终回复 / 错误）：日志不存在时抛错
+  getQueryLogDetail: (id) => request(`/api/querylogs/${encodeURIComponent(id)}`),
   // 按当前筛选条件导出 Query 日志（JSON 文件下载）
   exportQueryLogs: (params = {}) => download(`/api/querylogs/export${qs(params)}`, 'querylogs.json'),
   // 清除当前筛选条件下的 Query 日志（无筛选时清空全部），返回 { ok, removed }
@@ -244,7 +250,10 @@ export const api = {
   getOpLogs: (params = {}) => request(`/api/oplogs${qs(params)}`),
   getClocks: () => request('/api/clocks'),
   // 后台任务注册表（子代理 / 交接 / 工作流 / 团队运行等）：limit 为最近条数（默认 100，最大 500）
+  // 列表只含轻量字段（标题/状态/会话/token/时间），任务指令 / 结果 / 工具步骤点击行时再取
   getAgentTasks: (limit = 100) => request(`/api/agent-tasks?limit=${limit}`),
+  // 单个后台任务的完整详情（任务指令 / 结果 / 错误 / Meta 工具步骤）：任务不存在时抛错
+  getAgentTaskDetail: (id) => request(`/api/agent-tasks/${encodeURIComponent(id)}`),
   // 按当前筛选条件导出后台任务日志（JSON 文件下载，含完整任务指令 / 结果 / 工具步骤）
   exportAgentTasks: (params = {}) => download(`/api/agent-tasks/export${qs(params)}`, 'agent-tasks.json'),
   // 清除当前筛选条件下**已结束**的后台任务日志（运行中/排队中的任务保留），返回 { ok, removed }
@@ -371,6 +380,8 @@ export const api = {
   // 重启 Bot：force=false 时先等待进行中的消息 / AI 请求完成（超时自动强制重启），
   // force=true 立即强制重启
   restart: (force = false) => request('/api/restart', { method: 'POST', body: JSON.stringify({ force }) }),
+  // 取消等待中的重启，Bot 继续运行
+  cancelRestart: () => request('/api/restart/cancel', { method: 'POST' }),
   // 重启等待状态 + 进行中任务快照（面板轮询；boot 变化说明进程已重启）
   getRestartStatus: () => request('/api/restart/status'),
 

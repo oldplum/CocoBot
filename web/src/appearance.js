@@ -12,6 +12,7 @@ import { reactive } from 'vue'
 
 const STORAGE_KEY = 'aniabot.appearance.v1'
 
+// 默认外观对应 CocoBot 专属「深海冷灰」：冷灰白纸张 · 深海蓝、点阵纹理、浅色侧栏
 export const DEFAULT_APPEARANCE = Object.freeze({
   accent: '#224294',
   background: 'cocobot',

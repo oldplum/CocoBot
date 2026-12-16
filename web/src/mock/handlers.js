@@ -79,12 +79,12 @@ const bootAt = now0 - (2 * 3600 + 42 * 60) * 1000 // 演示：Bot 已运行 2 �
 function buildAgentTasks(nowSec) {
   const t = (delta) => nowSec - delta
   return [
-    { id: 't-m5x19k-8a1d', session_key: 'g:qq:123456', kind: 'subagent', status: 'running', title: '检索并整理 Vue 3 组合式 API 的迁移要点', result: '', error: '', stop_reason: '', meta: '{"tools":3}', tokens: 1820, created_at: t(120), started_at: t(118), updated_at: t(8), finished_at: 0 },
+    { id: 't-m5x19k-8a1d', session_key: 'g:qq:123456', kind: 'subagent', status: 'running', title: '检索并整理 Vue 3 组合式 API 的迁移要点', prompt: '检索 Vue 3 组合式 API 的迁移要点，整理成一份可直接粘贴到项目文档的清单，重点覆盖 ref / reactive、生命周期、props / emits 与 provide / inject。', result: '', error: '', stop_reason: '', meta: '{"tools":3}', tokens: 1820, created_at: t(120), started_at: t(118), updated_at: t(8), finished_at: 0 },
     { id: 't-m5x18c-2b7e', session_key: 'f:qq:10000', kind: 'handoff', status: 'waiting', title: '后台运行测试套件并等待结果', result: '', error: '', stop_reason: '', meta: '{"waiting":"team_member"}', tokens: 640, created_at: t(300), started_at: t(298), updated_at: t(20), finished_at: 0 },
-    { id: 't-m5x0ta-9c4b', session_key: 'g:qq:123456', kind: 'subagent', status: 'completed', title: '总结群聊近 100 条消息的讨论主题', result: '近 100 条消息主要围绕：1. 周末活动安排（约 40%）；2. 新版面板的截图与主题色讨论（约 35%）；3. 代码问题排查（约 25%）。\n活动安排集中在周六下午，有 6 人报名。', error: '', stop_reason: 'completed', meta: '{"tools":4,"iterations":6}', tokens: 5321, created_at: t(900), started_at: t(898), updated_at: t(700), finished_at: t(702) },
+    { id: 't-m5x0ta-9c4b', session_key: 'g:qq:123456', kind: 'subagent', status: 'completed', title: '总结群聊近 100 条消息的讨论主题', prompt: '读取本群最近 100 条消息，总结讨论主题与结论，标注参与人数较多的话题。', result: '近 100 条消息主要围绕：1. 周末活动安排（约 40%）；2. 新版面板的截图与主题色讨论（约 35%）；3. 代码问题排查（约 25%）。\n活动安排集中在周六下午，有 6 人报名。', error: '', stop_reason: 'completed', meta: '{"tools":4,"iterations":6}', tokens: 5321, created_at: t(900), started_at: t(898), updated_at: t(700), finished_at: t(702) },
     { id: 't-m5x0aa-1e6f', session_key: 'f:qq:10000', kind: 'workflow', status: 'failed', title: '多步骤迁移与构建校验', result: '', error: '步骤 build 失败：vite build failed（详见 tool-output 日志）', stop_reason: 'error', meta: '{"steps":3,"done":2}', tokens: 0, created_at: t(1800), started_at: t(1799), updated_at: t(1730), finished_at: t(1731) },
-    { id: 't-m5wzta-4d2a', session_key: 'g:qq:123456', kind: 'team_run', status: 'completed', title: '并行调研三个技术方案', result: '三个方案已汇总：A 方案成本最低…', error: '', stop_reason: 'completed', meta: '{"members":[{"name":"researcher","status":"completed","tokens":2400,"duration_ms":42000},{"name":"writer","status":"completed","tokens":1800,"duration_ms":28000}]}', tokens: 4210, created_at: t(5400), started_at: t(5398), updated_at: t(3600), finished_at: t(3601) },
-    { id: 't-m5wz8s-7b3c', session_key: 'g:qq:123456', kind: 'team_member', parent_id: 't-m5wzta-4d2a', status: 'completed', title: '整理方案对比表的输出', result: '对比表已生成。', error: '', stop_reason: 'completed', meta: '{"iterations":3,"tool_calls":[{"name":"write_file","arguments":"对比表.md","result":"已写入","duration_ms":1200}]}', tokens: 1800, created_at: t(5390), started_at: t(5388), updated_at: t(5000), finished_at: t(5001) },
+    { id: 't-m5wzta-4d2a', session_key: 'g:qq:123456', kind: 'team_run', status: 'completed', title: '并行调研三个技术方案', prompt: '并行调研三个候选技术方案（成本、维护成本、社区活跃度），最后汇总成对比结论。', result: '三个方案已汇总：A 方案成本最低…', error: '', stop_reason: 'completed', meta: '{"members":[{"name":"researcher","status":"completed","tokens":2400,"duration_ms":42000},{"name":"writer","status":"completed","tokens":1800,"duration_ms":28000}]}', tokens: 4210, created_at: t(5400), started_at: t(5398), updated_at: t(3600), finished_at: t(3601) },
+    { id: 't-m5wz8s-7b3c', session_key: 'g:qq:123456', kind: 'team_member', parent_id: 't-m5wzta-4d2a', status: 'completed', title: '整理方案对比表的输出', prompt: '整理方案对比表的输出\n\n把调研结果整理成 Markdown 对比表，包含成本、上手难度与风险。', result: '对比表已生成。', error: '', stop_reason: 'completed', meta: '{"iterations":3,"tool_calls":[{"name":"write_file","arguments":"对比表.md","result":"已写入","duration_ms":1200}]}', tokens: 1800, created_at: t(5390), started_at: t(5388), updated_at: t(5000), finished_at: t(5001) },
     { id: 't-m5wy2m-6c0d', session_key: 'f:qq:10000', kind: 'handoff', status: 'interrupted', title: '交接：继续整理周报数据', result: '', error: '', stop_reason: 'aborted', meta: '{}', tokens: 0, created_at: t(9000), started_at: 0, updated_at: t(8200), finished_at: 0 },
   ]
 }
@@ -479,20 +479,27 @@ function filterTaskLogs(c) {
   return list.filter((x) => inRange(x.trigger_time, c.query) && hasKeyword(x, c.query.get('keyword')))
 }
 
-// 后台任务日志筛选（列表与导出/清除共用）：与面板列表的本地筛选口径一致，
-// 关键词不区分大小写匹配标题 / 任务 ID / 会话键 / 任务指令。
+// 后台任务日志筛选（导出/清除共用，列表不返回大字段）：与面板导出的后端筛选口径
+// 一致，关键词不区分大小写匹配列表可见的标题 / 任务 ID / 会话键。
 function filterAgentTasks(c) {
   let list = state.agentTasks.filter((x) => x.kind !== 'turn')
   const status = c.query.get('status')
   const kind = c.query.get('kind')
-  const keyword = (c.query.get('keyword') || '').toLowerCase()
+  const keyword = (c.query.get('keyword') || '').trim().toLowerCase()
   if (status) list = list.filter((x) => x.status === status)
   if (kind) list = list.filter((x) => x.kind === kind)
   if (keyword) {
     list = list.filter((x) =>
-      [x.title, x.id, x.session_key, x.prompt].some((s) => (s || '').toLowerCase().includes(keyword)))
+      [x.title, x.id, x.session_key].some((s) => (s || '').toLowerCase().includes(keyword)))
   }
   return list
+}
+
+// 列表只返回轻量字段（与真实接口一致）：任务指令 / 结果 / 错误 / Meta 由详情接口
+// 按 ID 按需返回；错误只用 has_error 标记。
+function leanAgentTask(x) {
+  const { prompt, result, error, meta, ...rest } = x
+  return { ...rest, has_error: Boolean(error) }
 }
 
 const scopeCounts = (entries) => {
@@ -823,13 +830,22 @@ const routes = [
     m: 'GET', re: /^\/api\/agent-tasks$/, h: (c) => {
       const raw = parseInt(c.query.get('limit') || '100', 10)
       const limit = Math.max(1, Math.min(500, Number.isFinite(raw) ? raw : 100))
-      return state.agentTasks.slice(0, limit)
+      return state.agentTasks.filter((x) => x.kind !== 'turn').slice(0, limit).map(leanAgentTask)
     },
   },
   {
     m: 'GET', re: /^\/api\/agent-tasks\/export$/, h: (c) => {
       const items = filterAgentTasks(c)
       return { exported_at: new Date().toISOString(), total: items.length, items }
+    },
+  },
+  {
+    // 单任务详情（任务指令 / 结果 / 错误 / Meta）：列表只有轻量字段，点开行时再取
+    m: 'GET', re: /^\/api\/agent-tasks\/([^/]+)$/, h: (c) => {
+      const id = decodeURIComponent(c.params[0])
+      const hit = state.agentTasks.find((x) => x.id === id && x.kind !== 'turn')
+      if (!hit) return { status: 404, body: { error: '任务不存在或已过保留期' } }
+      return hit
     },
   },
   {
@@ -852,6 +868,7 @@ const routes = [
   { m: 'GET', re: /^\/api\/plugins$/, h: () => plugins },
   { m: 'GET', re: /^\/api\/balance$/, h: () => ({ ...rebase(seedBalance), updated_at: toLocalIso(new Date(Date.now() - 120_000)) }) },
   { m: 'POST', re: /^\/api\/restart$/, h: () => { addOpLog('system', 'restart', '面板请求重启 Bot，IP: 127.0.0.1'); return { ok: true, pending: false, busy: 0, status: demoRestartStatus } } },
+  { m: 'POST', re: /^\/api\/restart\/cancel$/, h: () => ({ ok: true, canceled: false, status: demoRestartStatus }) },
   { m: 'GET', re: /^\/api\/restart\/status$/, h: () => demoRestartStatus },
 
   // 通讯录
@@ -891,6 +908,13 @@ const routes = [
     },
   },
   {
+    // 单条日志详情：列表只下发摘要，点击行时按 ID 现取完整记录
+    m: 'GET', re: /^\/api\/querylogs\/([^/]+)$/, h: (c) => {
+      const id = decodeURIComponent(c.params[0])
+      return state.queryLogs.find((x) => x.id === id) || { status: 404, body: { error: '日志不存在或已被清除' } }
+    },
+  },
+  {
     m: 'DELETE', re: /^\/api\/querylogs$/, h: (c) => {
       const drop = new Set(filterQueryLogs(c).map((x) => x.id))
       const before = state.queryLogs.length
@@ -906,6 +930,13 @@ const routes = [
     m: 'GET', re: /^\/api\/tasklogs\/export$/, h: (c) => {
       const items = filterTaskLogs(c)
       return { exported_at: new Date().toISOString(), total: items.length, items }
+    },
+  },
+  {
+    // 单条执行日志详情：列表只下发摘要，点击行时按 ID 现取完整记录
+    m: 'GET', re: /^\/api\/tasklogs\/([^/]+)$/, h: (c) => {
+      const id = decodeURIComponent(c.params[0])
+      return state.taskLogs.find((x) => x.id === id) || { status: 404, body: { error: '日志不存在或已被清除' } }
     },
   },
   {
