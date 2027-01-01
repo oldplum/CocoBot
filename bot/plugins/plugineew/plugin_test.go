@@ -228,3 +228,60 @@ func TestLocalCalc(t *testing.T) {
 		t.Errorf("expected description 破坏性震感, got %s", GetIntensityDesc(strongInt))
 	}
 }
+
+func TestEEWEventExpiration(t *testing.T) {
+	now := time.Date(2027, 1, 1, 4, 56, 28, 0, time.Local)
+	maxAge := 10 * time.Minute
+
+	// 1. 正常实时预警：发震与发报均在时限内
+	fresh := EEWEvent{
+		EventID:    "202701010456.0001_1",
+		OriginTime: "2027-01-01 04:56:20",
+		ReportTime: "2027-01-01 04:56:27",
+	}
+	if expired, reason, _ := fresh.IsExpired(now, maxAge); expired {
+		t.Errorf("expected fresh event not expired, got reason=%s", reason)
+	}
+	if got := fresh.GetEventTime().Format("2006-01-02 15:04:05"); got != "2027-01-01 04:56:20" {
+		t.Errorf("expected GetEventTime to prefer earlier OriginTime, got %s", got)
+	}
+
+	// 2. 上游补发/迟发场景：OriginTime 已过去 18 分钟，但 ReportTime 为当前时间
+	delayed := EEWEvent{
+		EventID:    "202701010437.0001_1",
+		OriginTime: "2027-01-01 04:37:58",
+		ReportTime: "2027-01-01 04:56:27",
+	}
+	expired, reason, _ := delayed.IsExpired(now, maxAge)
+	if !expired || reason != "origin_time" {
+		t.Errorf("expected delayed event expired by origin_time, got expired=%v reason=%s", expired, reason)
+	}
+
+	// 3. 仅 ReportTime 且已过期
+	reportOnlyExpired := EEWEvent{
+		EventID:    "SC_TEST",
+		ReportTime: "2027-01-01 04:30:00",
+	}
+	expired, reason, _ = reportOnlyExpired.IsExpired(now, maxAge)
+	if !expired || reason != "report_time" {
+		t.Errorf("expected report-only event expired by report_time, got expired=%v reason=%s", expired, reason)
+	}
+
+	// 4. 缺失时间字段，回退 EventID 前缀判定过期
+	idOnlyExpired := EEWEvent{
+		EventID: "202701010437.0001_1",
+	}
+	expired, reason, _ = idOnlyExpired.IsExpired(now, maxAge)
+	if !expired || reason != "event_id" {
+		t.Errorf("expected event_id fallback expired, got expired=%v reason=%s", expired, reason)
+	}
+
+	// 5. 完全无法解析时间
+	unparseable := EEWEvent{
+		EventID: "INVALID",
+	}
+	expired, reason, _ = unparseable.IsExpired(now, maxAge)
+	if !expired || reason != "unparseable" {
+		t.Errorf("expected unparseable event to be rejected, got expired=%v reason=%s", expired, reason)
+	}
+}

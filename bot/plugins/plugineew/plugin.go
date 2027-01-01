@@ -44,7 +44,7 @@ func NewPlugin() *EEWPlugin {
 			Order:     plugin.LevelNormal,
 			ShowFor:   plugininfo.ShowForGroup | plugininfo.ShowForFriend,
 			Author:    "oldplum",
-			Version:   "1.3.2",
+			Version:   "1.3.3",
 		},
 	}
 }
@@ -611,19 +611,22 @@ func (p *EEWPlugin) processEEWEvent(bot bot.Bot, event EEWEvent) {
 		reportNum = 1
 	}
 
-	// 0. 历史旧预警过滤 (发报/发震时间超过设定的历史时限分钟数，如 10 分钟)
+	// 0. 历史旧预警过滤（同时校验发震时间 OriginTime 与发报时间 ReportTime，防止上游迟发/补发旧预警绕过）
 	if p.cfg.MaxAgeMinutes > 0 {
-		evtTime := event.GetEventTime()
-		if evtTime.IsZero() {
-			p.Logger.Warn("无法解析预警事件时间，静默忽略旧数据", "event_id", event.EventID)
-			return
-		}
-		if time.Since(evtTime) > time.Duration(p.cfg.MaxAgeMinutes)*time.Minute {
-			p.Logger.Info("预警发报时间超过历史时限，静默忽略旧数据",
-				"event_id", event.EventID,
-				"event_time", evtTime.Format("2006-01-02 15:04:05"),
-				"max_age_minutes", p.cfg.MaxAgeMinutes,
-			)
+		maxAge := time.Duration(p.cfg.MaxAgeMinutes) * time.Minute
+		if expired, reason, refTime := event.IsExpired(time.Now(), maxAge); expired {
+			if reason == "unparseable" {
+				p.Logger.Warn("无法解析预警事件时间，静默忽略旧数据", "event_id", event.EventID)
+			} else {
+				p.Logger.Info("预警时间超过历史时限，静默忽略旧数据",
+					"event_id", event.EventID,
+					"reason", reason,
+					"ref_time", refTime.Format("2006-01-02 15:04:05"),
+					"origin_time", event.OriginTime,
+					"report_time", event.ReportTime,
+					"max_age_minutes", p.cfg.MaxAgeMinutes,
+				)
+			}
 			return
 		}
 	}

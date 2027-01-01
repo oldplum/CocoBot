@@ -123,55 +123,115 @@ func (e *EEWEvent) GetIntensityNum() int {
 	}
 }
 
-// GetEventTime 超强全兼容时间解析：支持多种时间格式及 EventID (如 202607130727.0001_1) 时间前缀解析
-func (e *EEWEvent) GetEventTime() time.Time {
-	// 1. 优先尝试从 ReportTime 或 OriginTime 解析
-	for _, timeStr := range []string{e.ReportTime, e.OriginTime} {
-		timeStr = strings.TrimSpace(timeStr)
-		if timeStr == "" {
-			continue
-		}
-		timeStr = strings.ReplaceAll(timeStr, "/", "-")
+// parseEEWTime 解析预警时间字段，支持多种常见日期时间格式及 Unix 秒级时间戳
+func parseEEWTime(timeStr string) time.Time {
+	timeStr = strings.TrimSpace(timeStr)
+	if timeStr == "" {
+		return time.Time{}
+	}
+	timeStr = strings.ReplaceAll(timeStr, "/", "-")
 
-		formats := []string{
-			"2006-01-02 15:04:05",
-			"2006-01-02 15:04:05.000",
-			"2006-01-02 15:04",
-			"2006-01-02T15:04:05Z07:00",
-		}
-		for _, fmtStr := range formats {
-			if t, err := time.ParseInLocation(fmtStr, timeStr, time.Local); err == nil {
-				return t
-			}
-		}
-
-		if sec, err := strconv.ParseInt(timeStr, 10, 64); err == nil && sec > 1000000000 {
-			return time.Unix(sec, 0)
+	formats := []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04:05.000",
+		"2006-01-02 15:04",
+		"2006-01-02T15:04:05Z07:00",
+	}
+	for _, fmtStr := range formats {
+		if t, err := time.ParseInLocation(fmtStr, timeStr, time.Local); err == nil {
+			return t
 		}
 	}
 
-	// 2. 从 EventID 提取年月日时分 (如 202607130727.0001_1 提取前12位数字 202607130727)
+	if sec, err := strconv.ParseInt(timeStr, 10, 64); err == nil && sec > 1000000000 {
+		return time.Unix(sec, 0)
+	}
+	return time.Time{}
+}
+
+// GetOriginTime 解析发震时间 OriginTime
+func (e *EEWEvent) GetOriginTime() time.Time {
+	return parseEEWTime(e.OriginTime)
+}
+
+// GetReportTime 解析发报时间 ReportTime
+func (e *EEWEvent) GetReportTime() time.Time {
+	return parseEEWTime(e.ReportTime)
+}
+
+// parseEventIDTime 从 EventID 提取年月日时分 (如 202607130727.0001_1 提取前12位数字 202607130727)
+func (e *EEWEvent) parseEventIDTime() time.Time {
 	eventID := strings.TrimSpace(e.EventID)
-	if len(eventID) >= 12 {
-		var dateDigits strings.Builder
-		for _, r := range eventID {
-			if r >= '0' && r <= '9' {
-				dateDigits.WriteRune(r)
-				if dateDigits.Len() == 12 {
-					break
-				}
-			} else {
+	if len(eventID) < 12 {
+		return time.Time{}
+	}
+	var dateDigits strings.Builder
+	for _, r := range eventID {
+		if r >= '0' && r <= '9' {
+			dateDigits.WriteRune(r)
+			if dateDigits.Len() == 12 {
 				break
 			}
-		}
-		if dateDigits.Len() == 12 {
-			if t, err := time.ParseInLocation("200601021504", dateDigits.String(), time.Local); err == nil {
-				return t
-			}
+		} else {
+			break
 		}
 	}
-
+	if dateDigits.Len() == 12 {
+		if t, err := time.ParseInLocation("200601021504", dateDigits.String(), time.Local); err == nil {
+			return t
+		}
+	}
 	return time.Time{}
+}
+
+// GetEventTime 超强全兼容时间解析：优先取 OriginTime 与 ReportTime 中较早的有效时间，
+// 防止上游补发/延迟将较新的入库时间写入 ReportTime；两者均缺失时回退解析 EventID 时间前缀。
+func (e *EEWEvent) GetEventTime() time.Time {
+	originTime := e.GetOriginTime()
+	reportTime := e.GetReportTime()
+	switch {
+	case !originTime.IsZero() && !reportTime.IsZero():
+		if originTime.Before(reportTime) {
+			return originTime
+		}
+		return reportTime
+	case !originTime.IsZero():
+		return originTime
+	case !reportTime.IsZero():
+		return reportTime
+	default:
+		return e.parseEventIDTime()
+	}
+}
+
+// IsExpired 检查预警事件是否超过设定的历史时限 maxAge。
+// 同时校验发震时间 (OriginTime) 与发报时间 (ReportTime)，任一超时即判定过期，
+// 避免上游迟发/补发旧地震时以当前时间覆盖 ReportTime 从而绕过历史预警过滤。
+func (e *EEWEvent) IsExpired(now time.Time, maxAge time.Duration) (expired bool, reason string, refTime time.Time) {
+	originTime := e.GetOriginTime()
+	reportTime := e.GetReportTime()
+
+	if !originTime.IsZero() && now.Sub(originTime) > maxAge {
+		return true, "origin_time", originTime
+	}
+	if !reportTime.IsZero() && now.Sub(reportTime) > maxAge {
+		return true, "report_time", reportTime
+	}
+	if !originTime.IsZero() {
+		return false, "", originTime
+	}
+	if !reportTime.IsZero() {
+		return false, "", reportTime
+	}
+
+	evtTime := e.parseEventIDTime()
+	if evtTime.IsZero() {
+		return true, "unparseable", time.Time{}
+	}
+	if now.Sub(evtTime) > maxAge {
+		return true, "event_id", evtTime
+	}
+	return false, "", evtTime
 }
 
 // CENCEQItem 中国地震台网 历史速报项
